@@ -46,7 +46,8 @@ async fn start_proxy(backends: &[SocketAddr]) -> (SocketAddr, Arc<Pool>) {
     let pool = Arc::new(Pool::new(Policy {
         failure_threshold: 1,
         success_threshold: 1,
-        grace: Duration::from_secs(30),
+        not_ready_grace: Duration::from_secs(30),
+        removed_grace: Duration::from_secs(30),
     }));
     pool.update(backends, Instant::now());
     let (listener, addr) = listen().await;

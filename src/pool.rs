@@ -24,7 +24,10 @@ pub enum Failure {
 pub struct Policy {
     pub failure_threshold: u32,
     pub success_threshold: u32,
-    pub grace: Duration,
+    /// How long connections stay on a backend that answers but is not ready.
+    pub not_ready_grace: Duration,
+    /// How long connections stay on a backend that left the list.
+    pub removed_grace: Duration,
 }
 
 /// The backends and their state.
@@ -263,12 +266,17 @@ impl Pool {
     /// While no backend is healthy, connections to unhealthy ones stay: there is
     /// nowhere better to go, and they might still work.
     pub fn sweep(&self, now: Instant) {
-        let grace = self.policy.grace;
-        let expired = |since: Instant| now.duration_since(since) >= grace;
+        let Policy {
+            not_ready_grace,
+            removed_grace,
+            ..
+        } = self.policy;
         let mut backends = self.lock();
 
         backends.retain_mut(|backend| {
-            let remove = backend.removed_at.is_some_and(expired);
+            let remove = backend
+                .removed_at
+                .is_some_and(|removed| now.duration_since(removed) >= removed_grace);
             if remove {
                 backend.cut_connections("removed from the backend list");
             }
@@ -287,7 +295,9 @@ impl Pool {
             {
                 match last_failure {
                     Failure::NoResponse => backend.cut_connections("no response"),
-                    Failure::NotReady if expired(since) => backend.cut_connections("not ready"),
+                    Failure::NotReady if now.duration_since(since) >= not_ready_grace => {
+                        backend.cut_connections("not ready");
+                    }
                     Failure::NotReady => {}
                 }
             }
@@ -306,7 +316,8 @@ mod tests {
     use super::Failure::{NoResponse, NotReady};
     use super::*;
 
-    const GRACE: Duration = Duration::from_secs(30);
+    const NOT_READY_GRACE: Duration = Duration::from_secs(15);
+    const REMOVED_GRACE: Duration = Duration::from_secs(30);
 
     fn addr(n: u8) -> SocketAddr {
         ([10, 0, 0, n], 6443).into()
@@ -316,7 +327,8 @@ mod tests {
         let pool = Pool::new(Policy {
             failure_threshold: 3,
             success_threshold: 2,
-            grace: GRACE,
+            not_ready_grace: NOT_READY_GRACE,
+            removed_grace: REMOVED_GRACE,
         });
         let now = Instant::now();
         pool.update(&(1..=n).map(addr).collect::<Vec<_>>(), now);
@@ -423,9 +435,9 @@ mod tests {
         fail(&pool, 1, NotReady, now);
         assert_eq!(pool.pick(&[]).unwrap().addr(), addr(2));
 
-        pool.sweep(now + GRACE - Duration::from_secs(1));
+        pool.sweep(now + NOT_READY_GRACE - Duration::from_secs(1));
         assert!(!is_cut(&lease));
-        pool.sweep(now + GRACE);
+        pool.sweep(now + NOT_READY_GRACE);
         assert!(is_cut(&lease));
     }
 
@@ -445,8 +457,8 @@ mod tests {
         let (pool, now) = pool(2);
         let lease = lease_on(&pool, 1);
         fail(&pool, 1, NotReady, now);
-        pool.record(addr(1), Ok(()), now + GRACE);
-        pool.sweep(now + GRACE);
+        pool.record(addr(1), Ok(()), now + NOT_READY_GRACE);
+        pool.sweep(now + NOT_READY_GRACE);
         assert!(!is_cut(&lease));
     }
 
@@ -456,7 +468,7 @@ mod tests {
         fail(&pool, 2, NoResponse, now);
         let lease = lease_on(&pool, 1);
         fail(&pool, 1, NoResponse, now);
-        pool.sweep(now + GRACE * 2);
+        pool.sweep(now + NOT_READY_GRACE * 2);
         assert!(!is_cut(&lease));
         assert!(pool.pick(&[]).is_some());
 
@@ -474,7 +486,7 @@ mod tests {
 
         pool.sweep(now);
         assert!(!is_cut(&lease));
-        pool.sweep(now + GRACE);
+        pool.sweep(now + REMOVED_GRACE);
         assert!(is_cut(&lease));
     }
 
@@ -484,7 +496,7 @@ mod tests {
         let lease = lease_on(&pool, 1);
         pool.update(&[addr(2)], now);
         pool.update(&[addr(1), addr(2)], now);
-        pool.sweep(now + GRACE);
+        pool.sweep(now + REMOVED_GRACE);
         assert!(!is_cut(&lease));
         assert_eq!(pool.connections(addr(1)), 1);
     }

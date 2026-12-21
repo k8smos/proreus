@@ -61,7 +61,8 @@ async fn run(path: &str) -> Result<()> {
     let pool = Arc::new(Pool::new(Policy {
         failure_threshold: config.health.failure_threshold,
         success_threshold: config.health.success_threshold,
-        grace: config.connection.grace(),
+        not_ready_grace: config.connection.not_ready_grace(),
+        removed_grace: config.connection.removed_grace(),
     }));
     let (mut loader, credentials) = Loader::new(config.kubeconfig);
     loader.reload().await;

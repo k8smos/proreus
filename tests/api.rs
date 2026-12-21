@@ -195,7 +195,8 @@ async fn checks_continue_after_a_backend_is_removed() {
     let pool = Arc::new(Pool::new(Policy {
         failure_threshold: 3,
         success_threshold: 1,
-        grace: Duration::from_secs(30),
+        not_ready_grace: Duration::from_secs(30),
+        removed_grace: Duration::from_secs(30),
     }));
     pool.update(&[dead], Instant::now());
     let mut lease = pool.pick(&[]).unwrap();
@@ -356,7 +357,8 @@ async fn follows_the_api_server_list() {
     let pool = Arc::new(Pool::new(Policy {
         failure_threshold: 1,
         success_threshold: 1,
-        grace: Duration::ZERO,
+        not_ready_grace: Duration::ZERO,
+        removed_grace: Duration::ZERO,
     }));
     let (mut loader, credentials) = Loader::new(cluster.path("kubeconfig"));
     tokio::spawn(discovery::run(

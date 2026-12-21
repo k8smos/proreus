@@ -42,7 +42,8 @@ pub struct Health {
 pub struct Connection {
     pub dial_timeout_ms: u64,
     pub tcp_user_timeout_ms: u64,
-    pub grace_ms: u64,
+    pub not_ready_grace_ms: u64,
+    pub removed_grace_ms: u64,
 }
 
 fn default_listen() -> SocketAddr {
@@ -66,7 +67,7 @@ impl Default for Health {
         Self {
             interval_ms: 5_000,
             all_unhealthy_interval_ms: 1_000,
-            timeout_ms: 2_000,
+            timeout_ms: 3_000,
             failure_threshold: 3,
             success_threshold: 2,
         }
@@ -78,7 +79,8 @@ impl Default for Connection {
         Self {
             dial_timeout_ms: 2_000,
             tcp_user_timeout_ms: 30_000,
-            grace_ms: 30_000,
+            not_ready_grace_ms: 15_000,
+            removed_grace_ms: 30_000,
         }
     }
 }
@@ -92,8 +94,12 @@ impl Connection {
         Duration::from_millis(self.tcp_user_timeout_ms)
     }
 
-    pub fn grace(&self) -> Duration {
-        Duration::from_millis(self.grace_ms)
+    pub fn not_ready_grace(&self) -> Duration {
+        Duration::from_millis(self.not_ready_grace_ms)
+    }
+
+    pub fn removed_grace(&self) -> Duration {
+        Duration::from_millis(self.removed_grace_ms)
     }
 }
 
