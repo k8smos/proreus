@@ -1,0 +1,25 @@
+# Lets every node read the list of API servers, and nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: proreus
+  namespace: default
+rules:
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    resourceNames: [kubernetes]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: proreus
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: proreus
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:nodes

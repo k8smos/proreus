@@ -1,8 +1,6 @@
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -13,8 +11,10 @@ pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
     pub seeds: Vec<String>,
-    #[serde(default = "default_ca_file")]
-    pub ca_file: PathBuf,
+    #[serde(default = "default_kubeconfig")]
+    pub kubeconfig: PathBuf,
+    #[serde(default = "default_saved_list")]
+    pub saved_list: PathBuf,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     #[serde(default)]
@@ -45,8 +45,12 @@ fn default_listen() -> SocketAddr {
     (Ipv4Addr::LOCALHOST, 6543).into()
 }
 
-fn default_ca_file() -> PathBuf {
-    "/etc/kubernetes/pki/ca.crt".into()
+fn default_kubeconfig() -> PathBuf {
+    "/etc/kubernetes/kubelet.conf".into()
+}
+
+fn default_saved_list() -> PathBuf {
+    "/var/lib/proreus/backends".into()
 }
 
 fn default_log_level() -> String {

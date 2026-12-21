@@ -1,26 +1,18 @@
 //! End-to-end tests against fake backends on loopback.
 
-use std::{
-    io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::{Duration, Instant},
-};
+#![allow(clippy::unwrap_used)]
 
-use proreus::{
-    config::Connection,
-    health::{Tls, check},
-    pool::{Failure, Policy, Pool},
-    proxy,
-};
-use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
-use rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivateKeyDer};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
-use tokio_rustls::TlsAcceptor;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use proreus::config::Connection;
+use proreus::pool::{Failure, Policy, Pool};
+use proreus::proxy;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time;
 
 const LIMIT: Duration = Duration::from_millis(500);
 
@@ -80,7 +72,7 @@ async fn forwards_data_and_half_close() {
 
     assert_eq!(received[0], 7);
     assert!(received[1..] == data);
-    timeout(LIMIT, async {
+    time::timeout(LIMIT, async {
         while pool.connections(backend) > 0 {
             tokio::task::yield_now().await;
         }
@@ -109,103 +101,9 @@ async fn cuts_connections_of_a_dead_backend() {
     pool.update(&[first, second], Instant::now());
     pool.record(first, Err(Failure::NoResponse), Instant::now());
     pool.sweep(Instant::now());
-    let closed = timeout(LIMIT, client.read_u8()).await.unwrap();
+    let closed = time::timeout(LIMIT, client.read_u8()).await.unwrap();
     assert_eq!(closed.unwrap_err().kind(), ErrorKind::UnexpectedEof);
 
     let mut client = TcpStream::connect(proxy).await.unwrap();
     assert_eq!(client.read_u8().await.unwrap(), 2);
-}
-
-/// An HTTPS server that answers every request with `status`, and its CA in PEM.
-async fn api_server(status: &'static str, name: &str) -> (SocketAddr, String) {
-    let mut ca = CertificateParams::default();
-    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let certificate = CertificateParams::new([name.to_string()])
-        .unwrap()
-        .signed_by(&key, &ca)
-        .unwrap();
-    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.der().clone()],
-            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-        )
-        .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-    let (listener, addr) = listen().await;
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(mut stream) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut request = [0; 1024];
-                let n = stream.read(&mut request).await.unwrap();
-                assert!(request[..n].starts_with(b"GET /readyz HTTP/1.1\r\n"));
-                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-                stream.write_all(response.as_bytes()).await.unwrap();
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (addr, ca.pem())
-}
-
-#[tokio::test]
-async fn health_check_reads_the_status() {
-    let dir = tempfile::tempdir().unwrap();
-    for (status, expected) in [
-        ("200 OK", Ok(())),
-        ("401 Unauthorized", Ok(())),
-        ("403 Forbidden", Ok(())),
-        ("500 Internal Server Error", Err(Failure::NotReady)),
-    ] {
-        let (addr, ca) = api_server(status, "kubernetes").await;
-        let ca_file = dir.path().join("ca.crt");
-        std::fs::write(&ca_file, ca).unwrap();
-        let mut tls = Tls::new(ca_file);
-        assert_eq!(
-            check(addr, &tls.connector(), LIMIT).await,
-            expected,
-            "{status}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn health_check_verifies_the_server_once_the_ca_exists() {
-    let dir = tempfile::tempdir().unwrap();
-    let ca_file = dir.path().join("ca.crt");
-    let (addr, ca) = api_server("200 OK", "kubernetes").await;
-    let (_, other_ca) = api_server("200 OK", "kubernetes").await;
-    let mut tls = Tls::new(ca_file.clone());
-    assert_eq!(check(addr, &tls.connector(), LIMIT).await, Ok(()));
-
-    std::fs::write(&ca_file, other_ca).unwrap();
-    assert_eq!(
-        check(addr, &tls.connector(), LIMIT).await,
-        Err(Failure::NoResponse)
-    );
-
-    std::fs::write(&ca_file, ca).unwrap();
-    assert_eq!(check(addr, &tls.connector(), LIMIT).await, Ok(()));
-}
-
-#[tokio::test]
-async fn health_check_reports_no_response() {
-    let mut tls = Tls::new("/nonexistent".into());
-    let refused = unused_addr().await;
-    // Accepts connections in the kernel, but never answers.
-    let (_silent, silent) = listen().await;
-    for addr in [refused, silent] {
-        assert_eq!(
-            check(addr, &tls.connector(), LIMIT).await,
-            Err(Failure::NoResponse)
-        );
-    }
 }

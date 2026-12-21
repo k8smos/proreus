@@ -1,51 +1,53 @@
 //! Checks each API server's `/readyz` over its own TLS connection.
 
-use std::{
-    collections::HashSet,
-    io,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::collections::HashSet;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
-use rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, aws_lc_rs},
-    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    task::JoinSet,
-    time::{sleep, timeout},
-};
+use kube::Config;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time;
 use tokio_rustls::TlsConnector;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::{
-    config::Health,
-    pool::{Failure, Pool},
-};
+use crate::config::Health;
+use crate::credentials::Credentials;
+use crate::pool::{Failure, Pool};
 
 /// Always present in the API server certificates that kubeadm issues.
-const SERVER_NAME: &str = "kubernetes";
+pub const SERVER_NAME: &str = "kubernetes";
 const REQUEST: &[u8] =
     b"GET /readyz HTTP/1.1\r\nHost: kubernetes\r\nUser-Agent: proreus\r\nConnection: close\r\n\r\n";
 
-pub async fn run(pool: Arc<Pool>, options: Health, ca_file: PathBuf) {
-    let mut tls = Tls::new(ca_file);
+/// Checks every backend, forever.
+///
+/// The TLS settings are only rebuilt when the credentials change, so that TLS
+/// sessions can be resumed between checks.
+pub async fn run(pool: Arc<Pool>, options: Health, mut credentials: Credentials) {
+    let mut tls = connector(None).expect("no credentials to fail on");
+    credentials.mark_changed();
     loop {
-        check_all(&pool, &options, &tls.connector()).await;
+        if credentials.has_changed().unwrap_or(false) {
+            match connector(credentials.borrow_and_update().as_ref()) {
+                Ok(connector) => tls = connector,
+                Err(error) => warn!("cannot use the credentials for health checks: {error}"),
+            }
+        }
+        check_all(&pool, &options, &tls).await;
         let interval = if pool.any_healthy() {
             options.interval_ms
         } else {
             options.all_unhealthy_interval_ms
         };
         tokio::select! {
-            () = sleep(jitter(interval)) => {}
+            () = time::sleep(jitter(interval)) => {}
             () = pool.backend_added() => {}
         }
     }
@@ -76,8 +78,11 @@ async fn check_all(pool: &Pool, options: &Health, tls: &TlsConnector) {
     pool.sweep(Instant::now());
 }
 
+/// Checks one API server.
+///
+/// A refused request (401 or 403) counts as healthy: the server did answer.
 pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Result<(), Failure> {
-    let status = match timeout(limit, request(addr, tls)).await {
+    let status = match time::timeout(limit, request(addr, tls)).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
@@ -89,7 +94,6 @@ pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Res
         }
     };
     match status {
-        // Anonymous requests may be refused; an answer still proves the server works.
         200 | 401 | 403 => Ok(()),
         _ => {
             debug!(backend = %addr, status, "health check failed");
@@ -100,88 +104,49 @@ pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Res
 
 /// Sends the request and returns the HTTP status code.
 async fn request(addr: SocketAddr, tls: &TlsConnector) -> io::Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let tcp = TcpStream::connect(addr).await?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(SERVER_NAME).expect("valid name");
     let mut stream = tls.connect(name, tcp).await?;
     stream.write_all(REQUEST).await?;
 
-    // "HTTP/1.1 200"
-    let mut head = [0; 12];
+    let mut head = [0; "HTTP/1.1 200".len()];
     stream.read_exact(&mut head).await?;
-    std::str::from_utf8(&head)
-        .ok()
-        .filter(|head| head.starts_with("HTTP/1."))
-        .and_then(|head| head[9..].parse().ok())
+    parse_status(&head)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not an HTTP response"))
 }
 
-/// Builds TLS settings from the CA file, and rebuilds them when it changes.
-///
-/// The settings are kept between checks so that TLS sessions can be resumed.
-pub struct Tls {
-    ca_file: PathBuf,
-    ca: Option<Vec<u8>>,
-    connector: TlsConnector,
+/// Reads the status code from the start of a response, such as `HTTP/1.1 200`.
+fn parse_status(head: &[u8]) -> Option<u16> {
+    let (version, status) = str::from_utf8(head).ok()?.split_once(' ')?;
+    version
+        .starts_with("HTTP/1.")
+        .then(|| status.parse().ok())?
 }
 
-impl Tls {
-    pub fn new(ca_file: PathBuf) -> Self {
-        Self {
-            ca_file,
-            ca: None,
-            connector: insecure(),
-        }
-    }
+/// Builds the TLS settings: anonymous and unverified until there are credentials.
+pub fn connector(credentials: Option<&Config>) -> Result<TlsConnector, kube::Error> {
+    use kube::client::ConfigExt;
 
-    pub fn connector(&mut self) -> TlsConnector {
-        match std::fs::read(&self.ca_file) {
-            Ok(ca) if self.ca.as_ref() != Some(&ca) => {
-                match verified(&ca) {
-                    Ok(connector) => {
-                        info!(file = %self.ca_file.display(), "loaded the cluster CA");
-                        self.connector = connector;
-                    }
-                    Err(error) => {
-                        warn!(file = %self.ca_file.display(), "cannot use the CA file: {error:#}");
-                    }
-                }
-                self.ca = Some(ca);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warn!(file = %self.ca_file.display(), "cannot read the CA file: {error}");
-            }
-        }
-        self.connector.clone()
-    }
-}
-
-fn verified(ca: &[u8]) -> Result<TlsConnector> {
-    let mut roots = RootCertStore::empty();
-    for certificate in CertificateDer::pem_slice_iter(ca) {
-        roots.add(certificate.context("invalid PEM")?)?;
-    }
-    ensure!(!roots.is_empty(), "no certificates found");
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = match credentials {
+        Some(credentials) => credentials.rustls_client_config()?,
+        None => insecure(),
+    };
     Ok(Arc::new(config).into())
 }
 
 /// Used before the node has joined and received the CA. It only affects health
 /// checks: they carry no credentials, and node clients verify TLS themselves.
-fn insecure() -> TlsConnector {
+fn insecure() -> ClientConfig {
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let config = ClientConfig::builder_with_provider(provider.clone())
+    ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("aws-lc-rs supports the default versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerification(provider)))
-        .with_no_client_auth();
-    Arc::new(config).into()
+        .with_no_client_auth()
 }
 
 #[derive(Debug)]
@@ -219,5 +184,24 @@ impl ServerCertVerifier for NoVerification {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_status() {
+        assert_eq!(parse_status(b"HTTP/1.1 200"), Some(200));
+        assert_eq!(parse_status(b"HTTP/1.0 500"), Some(500));
+        for head in [
+            "SSH-2.0 200x",
+            "HTTP/1.1 abc",
+            "HTTP/1.\u{e9}200",
+            "HTTP/1.12000",
+        ] {
+            assert_eq!(parse_status(head.as_bytes()), None, "{head}");
+        }
     }
 }

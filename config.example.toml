@@ -2,12 +2,18 @@
 
 listen = "127.0.0.1:6543"
 
-# IPs or host names of the API servers. The port defaults to 6443.
+# IPs or host names of the API servers, used until the cluster provides the
+# actual list. The port defaults to 6443.
 seeds = ["10.0.0.11", "10.0.0.12", "10.0.0.13"]
 
-# Verifies the API servers during health checks. Until this file exists
-# (before `kubeadm join`), health checks skip certificate verification.
-ca_file = "/etc/kubernetes/pki/ca.crt"
+# The identity for health checks and for watching the API server list; its
+# `server` is ignored. The user needs the permissions in deploy/rbac.yaml.
+# Until this file exists (before `kubeadm join`), health checks are anonymous
+# and skip certificate verification.
+kubeconfig = "/etc/kubernetes/kubelet.conf"
+
+# The last known API server list, used after a restart.
+saved_list = "/var/lib/proreus/backends"
 
 # trace, debug, info, warn or error
 log_level = "info"

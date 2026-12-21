@@ -3,19 +3,14 @@
 //! All connections of a thread share one large buffer. It is only borrowed
 //! within a single poll, so an idle connection holds no buffer at all.
 
-use std::{
-    cell::RefCell,
-    future::poll_fn,
-    io,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
+use std::cell::RefCell;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use std::{future, io};
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
-    try_join,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::try_join;
 
 const BUFFER_SIZE: usize = 256 * 1024;
 
@@ -36,7 +31,7 @@ async fn copy(
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let mut unsent = Unsent::default();
-    poll_fn(|cx| {
+    future::poll_fn(|cx| {
         loop {
             ready!(unsent.poll_flush(cx, &mut writer))?;
             if ready!(poll_transfer(cx, &mut reader, &mut writer, &mut unsent))? == 0 {
@@ -95,13 +90,12 @@ impl Unsent {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv4Addr, time::Duration};
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
 
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        time::sleep,
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time;
 
     use super::*;
 
@@ -123,8 +117,8 @@ mod tests {
         tokio::spawn(async move {
             server.write_all(&data).await.unwrap();
         });
-        // Let every socket buffer fill up first.
-        sleep(Duration::from_millis(100)).await;
+        let time_to_fill_every_socket_buffer = Duration::from_millis(100);
+        time::sleep(time_to_fill_every_socket_buffer).await;
         let mut received = Vec::new();
         client.read_to_end(&mut received).await.unwrap();
         assert!(received == expected);

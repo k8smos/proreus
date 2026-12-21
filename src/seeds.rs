@@ -1,13 +1,10 @@
 //! Turns the configured seeds into backend addresses.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use tokio::{net::lookup_host, time::sleep};
+use tokio::{net, time};
 use tracing::warn;
 
 use crate::pool::Pool;
@@ -16,34 +13,35 @@ const DEFAULT_PORT: u16 = 6443;
 const REFRESH: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 
-/// Resolves the seeds periodically and keeps the pool up to date.
-pub async fn run(pool: Arc<Pool>, seeds: Vec<String>) {
+/// Resolves the seeds periodically and adds them to the `known` backends.
+///
+/// A failed lookup says nothing about the backends found earlier, so they stay.
+pub async fn run(pool: &Pool, seeds: &[String], known: &[SocketAddr]) {
+    pool.update(known, Instant::now());
     loop {
-        let mut addrs = Vec::new();
-        let mut complete = true;
-        for seed in &seeds {
+        let mut addrs = known.to_vec();
+        for seed in seeds {
             match resolve(seed).await {
                 Ok(resolved) => addrs.extend(resolved),
                 Err(error) => {
                     warn!(seed, "cannot use seed: {error:#}");
-                    complete = false;
+                    addrs.extend(pool.addrs());
                 }
             }
         }
-        if !complete {
-            // A failed lookup says nothing about the backends found earlier.
-            addrs.extend(pool.addrs());
-        }
         pool.update(&addrs, Instant::now());
-        sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
+        time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
     }
 }
 
 async fn resolve(seed: &str) -> Result<Vec<SocketAddr>> {
     let addrs: Vec<_> = match seed.parse::<IpAddr>() {
         Ok(ip) => vec![(ip, DEFAULT_PORT).into()],
-        Err(_) if has_port(seed) => lookup_host(seed).await.context("lookup failed")?.collect(),
-        Err(_) => lookup_host((seed, DEFAULT_PORT))
+        Err(_) if has_port(seed) => net::lookup_host(seed)
+            .await
+            .context("lookup failed")?
+            .collect(),
+        Err(_) => net::lookup_host((seed, DEFAULT_PORT))
             .await
             .context("lookup failed")?
             .collect(),

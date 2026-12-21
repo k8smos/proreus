@@ -1,16 +1,13 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use proreus::{
-    config::Config,
-    health,
-    pool::{Policy, Pool},
-    proxy, seeds,
-};
-use tokio::{
-    net::TcpListener,
-    signal::unix::{SignalKind, signal},
-};
+use proreus::config::Config;
+use proreus::credentials::Loader;
+use proreus::pool::{Policy, Pool};
+use proreus::{discovery, health, proxy};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
 
 const DEFAULT_CONFIG: &str = "/etc/proreus/config.toml";
@@ -27,6 +24,10 @@ fn main() -> Result<()> {
         .with_max_level(level)
         .with_ansi(false)
         .init();
+
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("installed only once");
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -45,11 +46,22 @@ async fn run(config: Config) -> Result<()> {
         success_threshold: config.health.success_threshold,
         grace: config.connection.grace(),
     }));
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (mut loader, credentials) = Loader::new(config.kubeconfig);
+    loader.reload().await;
+    let discovery = discovery::run(
+        pool.clone(),
+        config.seeds,
+        config.saved_list,
+        credentials.clone(),
+        config.listen,
+    );
+
+    let mut terminate = unix::signal(SignalKind::terminate())?;
+    let mut interrupt = unix::signal(SignalKind::interrupt())?;
     tokio::select! {
-        () = seeds::run(pool.clone(), config.seeds) => {}
-        () = health::run(pool.clone(), config.health, config.ca_file) => {}
+        () = loader.run() => {}
+        () = discovery => {}
+        () = health::run(pool.clone(), config.health, credentials) => {}
         () = proxy::serve(listener, pool, config.connection) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}

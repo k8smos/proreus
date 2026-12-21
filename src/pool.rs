@@ -2,15 +2,11 @@
 //!
 //! Nothing here does I/O or reads the clock, so every rule can be unit-tested.
 
-use std::{
-    collections::HashSet,
-    net::{IpAddr, SocketAddr},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
@@ -23,6 +19,7 @@ pub enum Failure {
     NotReady,
 }
 
+/// When to change a backend's health, and when to cut its connections.
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub failure_threshold: u32,
@@ -30,6 +27,7 @@ pub struct Policy {
     pub grace: Duration,
 }
 
+/// The backends and their state.
 pub struct Pool {
     policy: Policy,
     backends: Mutex<Vec<Backend>>,
@@ -82,11 +80,12 @@ impl Drop for Lease {
 }
 
 impl Backend {
+    /// A backend counts as healthy until proven otherwise, so that startup does
+    /// not wait for health checks.
     fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
             local: false,
-            // Usable until proven otherwise, so that startup does not wait for health checks.
             health: Health::Healthy { failures: 0 },
             removed_at: None,
             connections: Arc::default(),
@@ -130,7 +129,9 @@ impl Pool {
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Backend>> {
-        self.backends.lock().unwrap()
+        self.backends
+            .lock()
+            .expect("nothing panics while holding the lock")
     }
 
     /// Replaces the backend list. An empty list is ignored.
@@ -248,6 +249,13 @@ impl Pool {
     }
 
     /// Cuts the connections that must not stay. Call after recording a round of results.
+    ///
+    /// - Removed backends: after the grace period.
+    /// - Unhealthy backends that do not respond: at once.
+    /// - Unhealthy backends that respond: after the grace period.
+    ///
+    /// While no backend is healthy, connections to unhealthy ones stay: there is
+    /// nowhere better to go, and they might still work.
     pub fn sweep(&self, now: Instant) {
         let grace = self.policy.grace;
         let expired = |since: Instant| now.duration_since(since) >= grace;
@@ -261,7 +269,6 @@ impl Pool {
             !remove
         });
 
-        // With nowhere better to go, keep what might still work.
         if !any_healthy(&backends) {
             return;
         }
@@ -290,7 +297,8 @@ fn any_healthy(backends: &[Backend]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure::*, *};
+    use super::Failure::{NoResponse, NotReady};
+    use super::*;
 
     const GRACE: Duration = Duration::from_secs(30);
 

@@ -1,20 +1,20 @@
 //! Forwards TCP connections to a backend without terminating TLS.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use socket2::SockRef;
-use tokio::{
-    net::{TcpListener, TcpSocket, TcpStream},
-    time::{sleep, timeout},
-};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time;
 use tracing::{debug, warn};
 
-use crate::{
-    config::Connection,
-    copy::copy_both,
-    pool::{Lease, Pool},
-};
+use crate::config::Connection;
+use crate::copy;
+use crate::pool::{Lease, Pool};
 
+/// Accepts connections and forwards each one, forever.
 pub async fn serve(listener: TcpListener, pool: Arc<Pool>, options: Connection) {
     let options = Arc::new(options);
     loop {
@@ -23,9 +23,9 @@ pub async fn serve(listener: TcpListener, pool: Arc<Pool>, options: Connection) 
                 tokio::spawn(forward(client, pool.clone(), options.clone()));
             }
             Err(error) => {
-                // Usually out of file descriptors; give connections time to close.
+                // Usually out of file descriptors: retrying at once would only spin.
                 warn!("cannot accept a connection: {error}");
-                sleep(Duration::from_millis(100)).await;
+                time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
@@ -38,7 +38,7 @@ async fn forward(mut client: TcpStream, pool: Arc<Pool>, options: Arc<Connection
     };
     let _ = client.set_nodelay(true);
     tokio::select! {
-        result = copy_both(&mut client, &mut backend) => {
+        result = copy::copy_both(&mut client, &mut backend) => {
             if let Err(error) = result {
                 debug!(backend = %lease.addr(), "connection ended: {error}");
             }
@@ -70,7 +70,7 @@ async fn dial(addr: SocketAddr, options: &Connection) -> io::Result<TcpStream> {
     };
     socket.set_nodelay(true)?;
     set_user_timeout(&socket, options.tcp_user_timeout())?;
-    timeout(options.dial_timeout(), socket.connect(addr))
+    time::timeout(options.dial_timeout(), socket.connect(addr))
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
