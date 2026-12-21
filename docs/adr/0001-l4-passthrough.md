@@ -1,13 +1,13 @@
-# 轉發採用 L4 passthrough，不終止 TLS
+# Forward with L4 passthrough, without terminating TLS
 
-kubelet 以 client certificate 向 kube-apiserver 證明身分。若在 proxy 終止 TLS，apiserver 就看不到這張憑證，proxy 必須改持能代傳身分的高權限憑證，並部署到每個節點，任何一台被攻破都可能危及整個叢集。因此我們只轉發加密流量，以「連線」而非「請求」為單位平衡負載。
+kubelet proves its identity to kube-apiserver with a client certificate. If the proxy terminated TLS, the API server would no longer see that certificate, so the proxy would need a highly privileged credential that can act for other identities, on every node. One compromised node could then endanger the whole cluster. We therefore forward the encrypted traffic only, and balance connections rather than requests.
 
 ## Considered Options
 
-- **L7 proxy**：可逐請求平衡，但有上述的身分與權限問題。
-- **L4 passthrough（採用）**：身分直達 apiserver，proxy 不需要高權限。
+- **L7 proxy**: could balance each request, but has the identity and privilege problem above.
+- **L4 passthrough (chosen)**: the API server sees the real identity, and the proxy needs no high privileges.
 
 ## Consequences
 
-- 長連線會固定在同一個 backend；重新分配依賴 apiserver 的 `--goaway-chance`。
-- `/readyz` health check 仍然可行：它是 proxy 自己發出的獨立 HTTPS 請求，不需要解密轉發的流量。
+- A long-lived connection stays on one backend; spreading connections again relies on the API server's `--goaway-chance`.
+- `/readyz` health checks still work: they are separate HTTPS requests by the proxy itself, and need no access to the forwarded traffic.

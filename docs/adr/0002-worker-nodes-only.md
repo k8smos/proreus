@@ -1,15 +1,15 @@
-# 只安裝在 worker node
+# Install on worker nodes only
 
-狀態：已由 [ADR-0004](./0004-all-nodes-dedicated-port.md) 取代。
+Status: superseded by [ADR-0004](./0004-all-nodes-dedicated-port.md).
 
-CP node 上的元件連 `localhost:6443` 就是本機 apiserver，所以 Proreus 只安裝在 worker node，並監聽相同的 `127.0.0.1:6443`。如此一來，全叢集共用設定的 DaemonSet（kube-proxy、Cilium）在兩種節點上都能使用同一個位址。這與 RKE2 的模式相同。
+On a CP node, components that connect to `localhost:6443` reach the local API server, so Proreus is only installed on worker nodes, where it listens on the same `127.0.0.1:6443`. DaemonSets that share one configuration across the cluster (kube-proxy, Cilium) can then use the same address on both kinds of node. RKE2 works the same way.
 
 ## Considered Options
 
-- **所有節點都安裝（Talos KubePrism 的模式）**：CP node 的本機 apiserver 故障時仍可 failover，但要處理與 apiserver 的 port 衝突，也要避免 CP kubelet 連到較舊的 apiserver 而違反 version skew policy。
-- **只裝 worker（採用）**：範圍較小；CP kubelet 交給 kubeadm 的 `ControlPlaneKubeletLocalMode`（1.35 GA）處理。
+- **Install on all nodes (as Talos KubePrism does)**: a CP node can fail over when its own API server is down, but the port conflicts with the API server, and the kubelet on a CP node must not reach an older API server, which would violate the version skew policy.
+- **Workers only (chosen)**: smaller scope; kubeadm's `ControlPlaneKubeletLocalMode` (GA in 1.35) takes care of the kubelet on CP nodes.
 
 ## Consequences
 
-- 本機 apiserver 故障時，該 CP node 上走 localhost 的元件不會 failover。我們接受這點：那台 CP node 本來就已故障。
-- Local endpoint 的 port 必須與 apiserver 相同，且 apiserver 必須監聽 loopback。
+- When the local API server is down, components on that CP node that use localhost do not fail over. We accept this: that CP node is already broken.
+- The local endpoint must use the same port as the API server, and the API server must listen on loopback.

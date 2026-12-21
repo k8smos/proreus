@@ -1,20 +1,20 @@
-# 安裝在所有節點，並使用獨立的 port
+# Install on all nodes, on a port of its own
 
-取代 [ADR-0002](./0002-worker-nodes-only.md)。
+Supersedes [ADR-0002](./0002-worker-nodes-only.md).
 
-kubeadm 讓 CP node 的 kubelet 固定連本機 apiserver，因此 apiserver 一故障，整台 CP node 就會變成 `NotReady`。我們改為在所有節點安裝 Proreus，並監聽 `127.0.0.1:6543`，讓 CP node 的元件可以 failover，把故障範圍縮小到那一個 apiserver。CP node 上的 controller-manager 和 scheduler 也一併接管，否則它們仍會隨本機 apiserver 失效。這與 Talos KubePrism 的模式相同。
+kubeadm points the kubelet of a CP node at the local API server, so when that API server fails, the whole CP node becomes `NotReady`. We now install Proreus on all nodes, listening on `127.0.0.1:6543`, so that components on a CP node can fail over and the failure stays limited to that one API server. The takeover includes controller-manager and scheduler on CP nodes, which would otherwise still fail together with the local API server. Talos KubePrism works the same way.
 
-ADR-0002 當初的顧慮這樣處理：獨立的 port 不會與 apiserver 衝突；CP node 優先使用本機 apiserver，避免升級期間 kubelet 連到較舊的 apiserver。
+The concerns of ADR-0002 are handled as follows: a port of its own does not conflict with the API server, and a CP node prefers its local API server, so that its kubelet does not reach an older one during an upgrade.
 
 ## Considered Options
 
-- **只裝 worker，使用 6443（ADR-0002）**：CP node 不需安裝，但本機 apiserver 故障時無法 failover。
-- **所有節點，使用獨立的 port（採用）**。
-- **Port 7445（KubePrism）、7643**：同樣可行。選擇 6543 是因為好記；代價是與 `6443` 只差一個數字，且 IANA 已登記給很少見的 `lds-distrib`，部分 PostgreSQL 連線池也使用它。
+- **Workers only, on 6443 (ADR-0002)**: nothing to install on CP nodes, but no failover when the local API server is down.
+- **All nodes, on a port of its own (chosen)**.
+- **Port 7445 (KubePrism) or 7643**: would work as well. 6543 is easy to remember; the price is that it differs from `6443` by a single digit, that IANA has assigned it to the rarely seen `lds-distrib`, and that some PostgreSQL connection poolers use it.
 
 ## Consequences
 
-- Proreus 故障也會影響 CP node 的 kubelet、controller-manager 和 scheduler。
-- 全叢集共用設定的 DaemonSet（kube-proxy、Cilium）必須等所有節點都安裝後才能切換。
-- 無法再用 `/etc/hosts` 接管，因為它不能改變 port。
-- 升級期間本機 apiserver 又剛好故障時，CP node 的 kubelet、controller-manager、scheduler 可能短暫連到較舊的 apiserver。
+- A failure of Proreus also affects kubelet, controller-manager and scheduler on CP nodes.
+- DaemonSets that share one configuration across the cluster (kube-proxy, Cilium) can only be switched once Proreus runs on all nodes.
+- `/etc/hosts` can no longer be used for the takeover, because it cannot change the port.
+- If the local API server fails during an upgrade, kubelet, controller-manager and scheduler on that CP node may briefly reach an older API server.
