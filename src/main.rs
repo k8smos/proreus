@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Policy, Pool};
-use proreus::{discovery, health, install, logging, proxy};
+use proreus::{discovery, health, install, logging, proxy, takeover};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -57,6 +57,7 @@ async fn run(path: &str) -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
     info!(listen = %config.listen, "started");
+    takeover::check(config.listen);
 
     let pool = Arc::new(Pool::new(Policy {
         failure_threshold: config.health.failure_threshold,

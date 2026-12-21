@@ -1,6 +1,6 @@
 # Proreus design
 
-Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); this includes `install` and `uninstall`. The takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); this includes `install` and `uninstall`. Metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Problem
 
@@ -118,7 +118,7 @@ Notes:
 - For new clusters, adding `127.0.0.1` and `localhost` to `certSANs` at `kubeadm init` is recommended. It is not required when only kubelet is taken over.
 - There is no takeover through `/etc/hosts`: it can change the IP but not the port, and tools such as cloud-init may revert it.
 
-Proreus checks once, at startup, whether the takeover of these files is still in place, and logs a warning if not. It never changes them by itself, and skips files that do not exist yet. There is no periodic check: mainly a new kubelet bootstrap would change them, which is rare. The price is that such a change is only noticed at the next start.
+Proreus checks once, at startup, whether the takeover of these files is still in place, and logs a warning if not. It never changes them by itself, and skips files that do not exist yet. There is no periodic check: mainly a new kubelet bootstrap would change them, which is rare. The price is that such a change is only noticed at the next start. The first `install` on a node also logs these warnings, because the service starts before the takeover.
 
 ## Joining
 
@@ -255,7 +255,7 @@ Checked items passed in the lab or in a kind cluster, on container nodes running
 - [ ] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
 - [x] `uninstall` stops without changing the node when the address to restore cannot be reached
 - [ ] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
-- [ ] When `kubelet.conf` was changed back, Proreus logs a warning at startup
+- [x] When `kubelet.conf` was changed back, Proreus logs a warning at startup
 - [x] Proreus works when deployed with only files and a service, without `install`
 - [ ] All of the above passes on Debian and on Flatcar
 - [ ] Latency, CPU and memory are no worse than those of local-apiserver-lb (Go), with lower CPU and memory use as the main goal. Direct connections are measured as well, as the baseline.
