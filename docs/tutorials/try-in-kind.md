@@ -110,7 +110,7 @@ All three are still `Ready`, also the control plane node without an API server.
 docker exec proreus-control-plane mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/
 ```
 
-After about a minute, `journalctl` on the worker shows that the backend has returned. New connections use both API servers again.
+After about a minute, `journalctl` on the worker shows that the API server is in the list again. New connections use both API servers again.
 
 ## Clean up
 
