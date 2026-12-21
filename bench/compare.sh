@@ -1,12 +1,12 @@
 #!/bin/sh
 # Compares the working tree with another revision, in a Podman container.
-# Usage: bench/compare.sh REVISION [ROUNDS]
+# Usage: bench/compare.sh [REVISION] [ROUNDS]
 #
 # To compare something else as well, put an executable that takes proreus's
 # config file as its only argument in target/bench/extra/.
 set -eu
 
-revision=$1
+revision=${1:-main}
 rounds=${2:-3}
 cd "$(git rev-parse --show-toplevel)"
 out=target/bench

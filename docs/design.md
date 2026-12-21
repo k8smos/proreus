@@ -296,7 +296,7 @@ Checked items passed in the lab, in a kind cluster (both with container nodes ru
 
 ## Performance (2026-12-21)
 
-Measured with `just bench`: a 5-CPU arm64 VM with simulated API servers, averages of two rounds. local-apiserver-lb is at commit `5aea32c`, with least-connections balancing, the same check interval and its own discovery enabled; `target/bench/extra` held a small script that starts it.
+Measured with `bench/compare.sh`: a 5-CPU arm64 VM with simulated API servers, averages of two rounds. local-apiserver-lb is at commit `5aea32c`, with least-connections balancing, the same check interval and its own discovery enabled; `target/bench/extra` held a small script that starts it.
 
 | | Proreus | local-apiserver-lb (Go) |
 |---|---|---|

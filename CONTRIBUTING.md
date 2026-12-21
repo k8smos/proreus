@@ -4,9 +4,16 @@ Everything in this repository is in English: code, logs, documentation and commi
 
 ## Checks
 
-Run `just check` before every commit. It needs `just` and `cargo-deny`, and it must pass without warnings.
+Run these before every commit. They must pass without warnings, and the last one needs `cargo-deny`:
 
-It enforces, among others:
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- --deny warnings
+cargo test --workspace --locked
+cargo deny check
+```
+
+They enforce, among others:
 
 - No `unsafe` code.
 - No `unwrap()` outside tests. Use `expect()` only for what cannot fail, with the reason as its message.
@@ -42,7 +49,7 @@ Improve names and split functions before explaining code in a comment.
 
 ## Performance
 
-Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `just bench`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman, with more than 2 GB of memory for the build.
+Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `bench/compare.sh`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman, with more than 2 GB of memory for the build.
 
 ## Commits
 
