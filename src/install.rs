@@ -1,4 +1,5 @@
-//! `proreus install` and `proreus uninstall`: change this node, and nothing else.
+//! `proreus install` and `proreus uninstall`: change this node, and nothing else
+//! except for the permissions in `deploy/rbac.yaml`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use http::Request;
 use k8s_openapi::api::authentication::v1::SelfSubjectReview;
 use k8s_openapi::api::core::v1::{ConfigMap, Node};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -23,6 +25,8 @@ use crate::kubeconfig::{self, Endpoint};
 pub const CONFIG: &str = "/etc/proreus/config.toml";
 const UNIT: &str = "/etc/systemd/system/proreus.service";
 const UNIT_TEXT: &str = include_str!("../deploy/proreus.service");
+const RBAC: &str = include_str!("../deploy/rbac.yaml");
+const ADMIN_KUBECONFIG: &str = "/etc/kubernetes/admin.conf";
 const UNIT_BINARY: &str = "/usr/local/bin/proreus";
 const STATE: &str = "/var/lib/proreus";
 /// Holds one file per component: where its kubeconfig pointed before the takeover.
@@ -89,7 +93,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     component::systemctl(&["enable", "--quiet", "proreus"])?;
     component::systemctl(&["restart", "proreus"])?;
     wait_for_api(&kubelet, &local).await?;
-    warn_without_permission(&kubelet, &local).await?;
+    ensure_permission(&kubelet, &local).await?;
 
     let components = Component::on_this_node();
     for component in &components {
@@ -213,7 +217,7 @@ pub async fn uninstall() -> Result<()> {
     println!("Removing the service ...");
     remove_service()?;
     remove_dir(Path::new(STATE))?;
-    println!("Done. {CONFIG} and the binary were kept.");
+    println!("Done. {CONFIG}, the binary and the cluster permissions were kept.");
     Ok(())
 }
 
@@ -357,19 +361,65 @@ async fn wait_for_api(kubelet: &Path, endpoint: &Endpoint) -> Result<String> {
     }
 }
 
-async fn warn_without_permission(kubelet: &Path, local: &Endpoint) -> Result<()> {
+/// Lets all nodes read the API server list, if this one may not yet.
+///
+/// Only a CP node has the administrator's credentials that this needs, so
+/// install proreus there first. Permissions that work already are not changed.
+async fn ensure_permission(kubelet: &Path, local: &Endpoint) -> Result<()> {
     let client = Client::try_from(client_config(kubelet, local).await?)?;
-    let api = Api::<EndpointSlice>::namespaced(client, "default");
-    let only_kubernetes = ListParams::default().fields("metadata.name=kubernetes");
-    if let Err(error) = api.list(&only_kubernetes).await {
+    let Err(error) = list_api_servers(&client).await else {
+        return Ok(());
+    };
+    let forbidden = matches!(&error, kube::Error::Api(status) if status.code == 403);
+    let admin = Path::new(ADMIN_KUBECONFIG);
+    if !forbidden || !admin.exists() {
         let reason = match error {
             kube::Error::Api(status) => status.message,
             other => other.to_string(),
         };
-        eprintln!("Warning: proreus cannot read the API server list yet: {reason}");
-        eprintln!("Until an administrator applies deploy/rbac.yaml, it only uses the seeds.");
+        eprintln!("Warning: proreus cannot read the API server list: {reason}");
+        eprintln!("Until it can, it only uses the seeds. This needs deploy/rbac.yaml.");
+        return Ok(());
+    }
+    println!("Allowing all nodes to read the API server list ...");
+    apply_rbac(admin, local)
+        .await
+        .context("applying deploy/rbac.yaml")?;
+    let deadline = Instant::now() + START_LIMIT;
+    while let Err(error) = list_api_servers(&client).await {
+        ensure!(
+            Instant::now() < deadline,
+            "proreus still cannot read the API server list: {error}"
+        );
+        time::sleep(Duration::from_secs(1)).await;
     }
     Ok(())
+}
+
+async fn list_api_servers(client: &Client) -> kube::Result<()> {
+    let api = Api::<EndpointSlice>::namespaced(client.clone(), "default");
+    let only_kubernetes = ListParams::default().fields("metadata.name=kubernetes");
+    api.list(&only_kubernetes).await.map(drop)
+}
+
+/// The API server parses the YAML itself.
+async fn apply_rbac(admin: &Path, local: &Endpoint) -> Result<()> {
+    let client = Client::try_from(client_config(admin, local).await?)?;
+    for (resource, manifest) in rbac_manifests()? {
+        let path = format!(
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/{resource}/proreus?fieldManager=proreus"
+        );
+        let request = Request::patch(path)
+            .header("Content-Type", "application/apply-patch+yaml")
+            .body(manifest.into())?;
+        client.request_text(request).await?;
+    }
+    Ok(())
+}
+
+fn rbac_manifests() -> Result<[(&'static str, &'static str); 2]> {
+    let (role, binding) = RBAC.split_once("\n---\n").context("unexpected layout")?;
+    Ok([("roles", role), ("rolebindings", binding)])
 }
 
 async fn wait_until_ready(kubelet: &Path) -> Result<()> {
@@ -427,6 +477,14 @@ mod tests {
         let kubelet = local_endpoint(([127, 0, 0, 1], 6543).into());
         assert!(new_config(&[], &kubelet).is_err());
         assert!(new_config(&["10.0.0.1".into()], &kubelet).is_ok());
+    }
+
+    #[test]
+    fn splits_the_rbac_manifests() {
+        let [role, binding] = rbac_manifests().unwrap();
+        assert!(role.1.contains("\nkind: Role\n"));
+        assert!(binding.1.contains("\nkind: RoleBinding\n"));
+        assert!(!binding.1.contains("\n---\n"));
     }
 
     #[test]

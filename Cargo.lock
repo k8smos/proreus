@@ -1339,6 +1339,7 @@ dependencies = [
  "anyhow",
  "fastrand",
  "futures",
+ "http",
  "if-addrs",
  "k8s-openapi",
  "kube",

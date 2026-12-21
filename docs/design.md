@@ -1,6 +1,6 @@
 # Proreus design
 
-Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); `install` and `uninstall` have been tested in a kind cluster with one CP node and one worker. The takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); this includes `install` and `uninstall`. The takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Problem
 
@@ -67,7 +67,8 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 
 - Only the CA and the client certificate are used. **`server` is ignored**: after the takeover it points back at Proreus.
 - Certificate files must be loaded again when they change.
-- Both options need RBAC that allows list and watch on the `kubernetes` EndpointSlice in the `default` namespace only. kubelet does not have this permission by default.
+- Both options need RBAC that allows list and watch on the `kubernetes` EndpointSlice in the `default` namespace only. kubelet does not have this permission by default. `proreus install` adds it for all nodes when it runs on a CP node, see [Installing and removing](#installing-and-removing).
+- Issuing a dedicated certificate automatically is left for later: a worker would need a certificate signing request, its approval and its own renewal. As long as Proreus runs as root, it would also protect little, because root can read kubelet's certificate anyway.
 - Until the credentials and RBAC are in place, forwarding goes on with the seeds or the saved list.
 
 ## Health check
@@ -167,26 +168,27 @@ Proreus is a single binary. It is not copied: the service runs it from where it 
 1. Creates `/etc/proreus/config.toml`, unless it exists.
 2. Checks that the port of the local endpoint is free, then installs and starts the systemd service.
 3. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here.
-4. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also be `Ready`.
+4. Checks that kubelet's credentials may read the API server list. If this is forbidden on a CP node, it applies `deploy/rbac.yaml` with `/etc/kubernetes/admin.conf`. On a worker, it only prints a warning.
+5. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also be `Ready`.
 
 "Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because kubelet may bypass Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
 
 If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
 
-CP nodes should be done one at a time. The installer only changes its own node, never the cluster. It warns when `deploy/rbac.yaml` has not been applied.
+Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
 
 `proreus uninstall`:
 
 1. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
 2. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
 3. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
-4. Removes the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file and the binary stay.
+4. Removes the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
 
 Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
-`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This covers:
+`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
 - **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and take over after joining with `postKubeadmCommands`.
@@ -245,7 +247,7 @@ Checked items passed in the lab or in a kind cluster, on container nodes running
 - [x] Workers stay `Ready` when any CP node loses power or its API server stops
 - [x] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
 - [ ] After `kubeadm upgrade`, the takeover is still in place on all nodes, including controller-manager and scheduler
-- [ ] Existing connections survive a brief `/readyz` failure (under 20 seconds)
+- [ ] Existing connections survive a `/readyz` failure of less than 20 seconds, as long as the API server still answers. Without an answer, they are cut early on purpose, so that node clients reconnect elsewhere
 - [x] The backend list follows when a CP node is added or removed
 - [x] Workers recover by themselves after all CP nodes restart
 - [x] With outdated seeds, Proreus still connects after a restart, using the saved list
@@ -305,14 +307,16 @@ The cause was not the number of threads: one connection copied many 256 KiB buff
 
 ## Lab results for Proreus (2026-12-21)
 
-Same environment as below. Proreus ran on all 6 nodes as a systemd service, deployed by hand, and took over kubelet everywhere plus controller-manager and scheduler on the CP nodes. "Lease gap" is the longest time between two renewals of a node's Lease; about 11 seconds is normal.
+Same environment as below. Proreus ran on all 6 nodes as a systemd service, first deployed by hand and later with `proreus install`, and took over kubelet everywhere plus controller-manager and scheduler on the CP nodes. "Lease gap" is the longest time between two renewals of a node's Lease; about 11 seconds is normal.
 
 | Test | Result |
 |---|---|
 | `deploy/rbac.yaml` missing, then applied | Forwarding goes on; the watch starts within 9 seconds of applying it |
 | API server stopped on the CP node that leads controller-manager | It keeps the leadership, no Lease gap. Existing connections stay on other CP nodes after recovery, new ones return to the local backend |
-| Network of a CP node cut | With the fix below, dead connections are cut after 15 to 21 seconds, workers stay `Ready` |
-| etcd of one CP node paused for 28 seconds | All nodes stay `Ready`, Lease gap up to 30 seconds, see below |
+| Network of a CP node cut | With the fix below, dead connections are cut after 15 to 24 seconds, workers stay `Ready`. The CP node itself becomes `NotReady` after about 55 seconds and recovers |
+| etcd of one CP node paused for 28 to 95 seconds | All nodes stay `Ready`. Lease gap of workers up to 34 seconds, of the affected CP node up to 44 seconds, see below |
+| `proreus install`, one worker first, then all other nodes | That worker only gets a warning, and has the list within seconds once the first CP node has applied the permissions |
+| `proreus uninstall` on all nodes | All kubeconfigs are byte for byte as before, all nodes `Ready` |
 | CP node removed with `kubeadm reset`, then joined again with the same IP | The list follows on every node |
 | All CP nodes restarted at once | Workers recover without restarting kubelet |
 | Restart with outdated seeds | Connects through the saved list |
@@ -322,7 +326,7 @@ Same environment as below. Proreus ran on all 6 nodes as a systemd service, depl
 Findings:
 
 - **Bug, fixed**: when the EndpointSlice dropped a dead CP node before 3 checks had failed, Proreus stopped checking it, and its connections hung for the full 30 seconds. One worker had a Lease gap of 50 seconds. In a repeat with the fix, no gap exceeded 11 seconds. No connection happened to go through the same sequence that time, so the proof is the regression test in `tests/api.rs`.
-- **A brief `/readyz` failure can still cut connections**: while etcd hangs, `/readyz` sometimes needs slightly more than 2 seconds, the timeout of the API server's own etcd check. Proreus's timeout is also 2 seconds, so the same failure counts as "not ready" or as "no response" by chance. Being cut was better for the clients here: the worker that kept its connection had the longest Lease gap. Since then, the timeout is 3 seconds and connections to a backend that is not ready are cut after 15 seconds instead of 30. This has not been repeated in the lab yet.
+- **A brief `/readyz` failure can still cut connections**: while etcd hangs, `/readyz` sometimes needs slightly more than 2 seconds, the timeout of the API server's own etcd check. Proreus's timeout was also 2 seconds, so the same failure counts as "not ready" or as "no response" by chance. Being cut was better for the clients here: the worker that kept its connection had the longest Lease gap. The timeout is now 3 seconds, and connections to a backend that is not ready are cut after 15 seconds instead of 30. Repeated 3 times with these values, most failures count as "not ready". Some still count as "no response", so the earliest cut came 18 seconds after the pause began.
 - **Log flood, fixed**: with all API servers down, each worker logged about 2,000 failed connections in 2 minutes. These are now logged at the `debug` level.
 - `kubeadm upgrade node` installs kube-proxy again in a cluster that runs without it, unless told otherwise. This is not related to Proreus.
 
