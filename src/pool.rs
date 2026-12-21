@@ -13,9 +13,9 @@ use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// No HTTP response: refused, timed out, or the TLS handshake failed.
+    /// Refused, no TLS handshake in time, or the connection broke.
     NoResponse,
-    /// The API server answered, but reported that it is not ready.
+    /// The API server is alive, but not ready, or too slow to say so.
     NotReady,
 }
 

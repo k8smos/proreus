@@ -30,7 +30,6 @@ log_format = "text"
 interval_ms = 5000
 # Used while every backend is unhealthy.
 all_unhealthy_interval_ms = 1000
-# Keep this above 2 seconds: /readyz takes that long to answer when etcd hangs.
 timeout_ms = 3000
 failure_threshold = 3
 success_threshold = 2
@@ -39,7 +38,7 @@ success_threshold = 2
 dial_timeout_ms = 2000
 # Closes a connection when sent data stays unacknowledged for this long (Linux only).
 tcp_user_timeout_ms = 30000
-# How long connections survive on a backend that answers but is not ready.
+# How long connections survive on a backend that is alive but not ready.
 not_ready_grace_ms = 15000
 # How long connections survive on a backend that left the backend list.
 removed_grace_ms = 30000

@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 
 use crate::config::Health;
@@ -80,38 +81,51 @@ async fn check_all(pool: &Pool, options: &Health, tls: &TlsConnector) {
 
 /// Checks one API server.
 ///
-/// A refused request (401 or 403) counts as healthy: the server did answer.
+/// A refused request (401 or 403) counts as healthy: the server did answer. A
+/// server that completes the TLS handshake but does not answer in time is alive,
+/// only slow: while etcd hangs, `/readyz` can take longer than the limit.
 pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Result<(), Failure> {
-    let status = match time::timeout(limit, request(addr, tls)).await {
-        Ok(Ok(status)) => status,
+    let deadline = time::Instant::now() + limit;
+    let mut stream = match time::timeout_at(deadline, connect(addr, tls)).await {
+        Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
             return Err(Failure::NoResponse);
         }
         Err(_) => {
-            debug!(backend = %addr, "health check timed out");
+            debug!(backend = %addr, "health check timed out while connecting");
             return Err(Failure::NoResponse);
         }
     };
-    match status {
-        200 | 401 | 403 => Ok(()),
-        _ => {
+    match time::timeout_at(deadline, request(&mut stream)).await {
+        Ok(Ok(200 | 401 | 403)) => Ok(()),
+        Ok(Ok(status)) => {
             debug!(backend = %addr, status, "health check failed");
+            Err(Failure::NotReady)
+        }
+        Ok(Err(error)) => {
+            debug!(backend = %addr, "health check failed: {error}");
+            Err(Failure::NoResponse)
+        }
+        Err(_) => {
+            debug!(backend = %addr, "health check timed out after the TLS handshake");
             Err(Failure::NotReady)
         }
     }
 }
 
-/// Sends the request and returns the HTTP status code.
-async fn request(addr: SocketAddr, tls: &TlsConnector) -> io::Result<u16> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+async fn connect(addr: SocketAddr, tls: &TlsConnector) -> io::Result<TlsStream<TcpStream>> {
     let tcp = TcpStream::connect(addr).await?;
     tcp.set_nodelay(true)?;
     let name = ServerName::try_from(SERVER_NAME).expect("valid name");
-    let mut stream = tls.connect(name, tcp).await?;
-    stream.write_all(REQUEST).await?;
+    tls.connect(name, tcp).await
+}
 
+/// Sends the request and returns the HTTP status code.
+async fn request(stream: &mut TlsStream<TcpStream>) -> io::Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    stream.write_all(REQUEST).await?;
     let mut head = [0; "HTTP/1.1 200".len()];
     stream.read_exact(&mut head).await?;
     parse_status(&head)

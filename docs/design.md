@@ -84,7 +84,7 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - At startup, all backends count as healthy, without waiting for the first check.
 - Checks use the credentials if there are any, and are anonymous otherwise. A 401 or 403 answer counts as healthy.
 - While no backend is healthy, the interval drops to 1 second (also with jitter), to recover faster.
-- The timeout must stay above 2 seconds. That is how long the API server waits for etcd in `/readyz`, so a shorter timeout would take "not ready" for "no response".
+- While etcd hangs, `/readyz` takes 2 to 4 seconds to answer. A check that times out after the TLS handshake therefore counts as "not ready", not as "no response": the API server is alive, only slow.
 - A failure is detected after 10 to 25 seconds, depending on whether the checks are refused or time out. With 1,000 nodes, each backend receives about 200 checks per second, so large clusters should use a longer interval.
 - The EndpointSlice alone is not enough: after an API server dies, it is only removed when its lease expires, 15 seconds by default.
 
@@ -95,8 +95,8 @@ The path of a kubeconfig sets the identity. Both options use the same code:
   - This keeps the rule that kubelet, controller-manager and scheduler must not be newer than the API server: during an upgrade, the API servers of other CP nodes may be older. The rule can only be broken briefly when the local API server fails in the middle of an upgrade, which we accept.
 - When connecting fails, try the next backend at once, without waiting for a health check. This does not count as a health check failure.
 - An unhealthy backend gets no new connections. What happens to its existing ones depends on the cause:
-  - **No HTTP answer** (connection refused, timeout): cut them at once, so that node clients reconnect.
-  - **An answer, but `/readyz` fails**: keep them, and cut them if the backend has not recovered after 15 seconds. This avoids mass reconnects while an API server is briefly unstable. It must not take longer: a node that hangs on such a backend becomes `NotReady` about 50 seconds after its last heartbeat.
+  - **No response** (connection refused, or no TLS handshake before the timeout): cut them at once, so that node clients reconnect.
+  - **Not ready** (`/readyz` fails, or does not answer in time after the TLS handshake): keep them, and cut them if the backend has not recovered after 15 seconds. This avoids mass reconnects while an API server is briefly unstable. It must not take longer: a node that hangs on such a backend becomes `NotReady` about 50 seconds after its last heartbeat.
 - A backend that leaves the list gets no new connections. Its existing ones are cut if it has not returned after 30 seconds, so that a brief change of the list causes no reconnects. Health checks go on during that time, so that connections to a dead backend are still cut at once.
 - Forwarded connections set `TCP_USER_TIMEOUT` to 30 seconds: a connection is closed when sent data stays unacknowledged for that long. This covers network failures that health checks do not see.
 - When no backend is healthy, fail open: keep forwarding and cut nothing. A CP node still tries its local backend first. Once a backend recovers, connections to the ones that are still unhealthy are cut.
@@ -281,7 +281,7 @@ Checked items passed in the lab, in a kind cluster (both with container nodes ru
 - [x] Workers stay `Ready` when any CP node loses power or its API server stops
 - [x] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
 - [x] After `kubeadm upgrade`, the takeover is still in place on all nodes, including controller-manager and scheduler
-- [ ] Existing connections survive a `/readyz` failure of less than 20 seconds, as long as the API server still answers. Without an answer, they are cut early on purpose, so that node clients reconnect elsewhere
+- [x] Existing connections survive a `/readyz` failure of less than 20 seconds, as long as the API server is alive. If it does not respond at all, they are cut early on purpose, so that node clients reconnect elsewhere
 - [x] The backend list follows when a CP node is added or removed
 - [x] Workers recover by themselves after all CP nodes restart
 - [x] With outdated seeds, Proreus still connects after a restart, using the saved list
@@ -360,7 +360,7 @@ Same environment as below. Proreus ran on all 6 nodes as a systemd service, firs
 Findings:
 
 - **Bug, fixed**: when the EndpointSlice dropped a dead CP node before 3 checks had failed, Proreus stopped checking it, and its connections hung for the full 30 seconds. One worker had a Lease gap of 50 seconds. In a repeat with the fix, no gap exceeded 11 seconds. No connection happened to go through the same sequence that time, so the proof is the regression test in `tests/api.rs`.
-- **A brief `/readyz` failure can still cut connections**: while etcd hangs, `/readyz` sometimes needs slightly more than 2 seconds, the timeout of the API server's own etcd check. Proreus's timeout was also 2 seconds, so the same failure counts as "not ready" or as "no response" by chance. Being cut was better for the clients here: the worker that kept its connection had the longest Lease gap. The timeout is now 3 seconds, and connections to a backend that is not ready are cut after 15 seconds instead of 30. Repeated 3 times with these values, most failures count as "not ready". Some still count as "no response", so the earliest cut came 18 seconds after the pause began.
+- **A brief `/readyz` failure can still cut connections**: while etcd hangs, `/readyz` sometimes needs slightly more than 2 seconds, the timeout of the API server's own etcd check. Proreus's timeout was also 2 seconds, so the same failure counts as "not ready" or as "no response" by chance. Being cut was better for the clients here: the worker that kept its connection had the longest Lease gap. The timeout is now 3 seconds, and connections to a backend that is not ready are cut after 15 seconds instead of 30. Repeated 3 times with these values, most failures count as "not ready". Some still count as "no response", so the earliest cut came 18 seconds after the pause began. A timeout after the TLS handshake now counts as "not ready", see [In kind](#in-kind).
 - **Log flood, fixed**: with all API servers down, each worker logged about 2,000 failed connections in 2 minutes. These are now logged at the `debug` level.
 - `kubeadm upgrade node` installs kube-proxy again in a cluster that runs without it, unless told otherwise. This is not related to Proreus.
 
@@ -390,7 +390,8 @@ Proreus at commit `6477165` on 3 CP nodes and 1 worker: Debian 13, containerd 2.
 | `enable kube-proxy` with 2 CP nodes and 1 worker | kube-proxy connects through Proreus on all nodes |
 | Cilium, certificates without `127.0.0.1` | The agents cannot connect. About 30 seconds after the certificate was reissued with `127.0.0.1`, all nodes are `Ready` |
 | A worker joins with a discovery file, then `uninstall`, with and without `install` before | kubelet uses the address from `cluster-info` again |
-| One API server cannot reach etcd for 10, 15 and 19 seconds | Connections survived 10 and 15 seconds. They were cut in all three runs of 19 seconds: `/readyz` sometimes took 4 seconds, longer than the timeout, which counts as "no response" |
+| One API server cannot reach etcd for 10, 15 and 19 seconds | Connections survived 10 and 15 seconds. They were cut in all three runs of 19 seconds: `/readyz` sometimes took 4 seconds, longer than the timeout, which counted as "no response". Since it counts as "not ready", they survived 19 seconds in three runs. A fourth run does not count, because both API servers stopped responding |
+| API server process frozen | Counts as "no response". Its connections were cut after 21 seconds |
 
 ## Lab results for the architecture (2026-12-21)
 

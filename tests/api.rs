@@ -186,6 +186,25 @@ async fn health_check_reports_no_response() {
     }
 }
 
+/// While etcd hangs, `/readyz` can take longer than the limit.
+#[tokio::test]
+async fn health_check_without_an_answer_after_the_handshake_is_not_ready() {
+    let cluster = Cluster::new();
+    let acceptor = cluster.acceptor();
+    let (listener, addr) = listen().await;
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        read_request(&mut stream).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let tls = health::connector(None).unwrap();
+    assert_eq!(
+        health::check(addr, &tls, LIMIT).await,
+        Err(Failure::NotReady)
+    );
+}
+
 /// The backend list may drop a dead API server before enough checks have failed.
 #[tokio::test]
 async fn checks_continue_after_a_backend_is_removed() {
