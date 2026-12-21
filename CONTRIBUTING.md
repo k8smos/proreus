@@ -61,4 +61,9 @@ Low CPU and memory use is a main goal. For a change that affects forwarding, hea
 
 Use [Conventional Commits](https://www.conventionalcommits.org/), for example `feat: watch the API server list`.
 
-Once the repository is on GitHub, `main` only changes through pull requests that pass CI. Until then, commit directly.
+Once the first version is released, `main` only changes through pull requests that pass CI. Until then, commit directly.
+
+## Releases
+
+1. Set the version in `Cargo.toml` and in the download commands in `docs`, and commit it together with `Cargo.lock`.
+2. Push a tag with the same version, such as `v0.1.0`. When CI passes, GitHub publishes the binaries as a pre-release.
