@@ -62,6 +62,7 @@ for _ in $(seq "$rounds"); do
     measure latency "$proxy" 50000
     measure churn "$proxy" 8 2000
     measure bulk "$proxy" 4 4096
+    measure busy "$proxy" 2 10
     stop
 
     start "$path"

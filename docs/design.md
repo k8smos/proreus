@@ -273,6 +273,24 @@ Measured with `just bench`: a 5-CPU arm64 VM with simulated API servers, average
 
 Watching the EndpointSlice with `kube-rs` costs about 2.8 MB of memory, mostly program code. Bulk transfer is slower because Proreus only uses one CPU core, but it needs less CPU for the same data. For the comparison with Pingora, see [ADR-0003](./adr/0003-tokio-over-pingora.md).
 
+### HAProxy
+
+HAProxy 3.4.10 from Alpine in TCP mode, with least-connections balancing and the same HTTPS check of `/readyz`. By default it runs one thread per CPU, so it was also measured with `nbthread 1`. These binaries were built in another way than those above, so only compare numbers within this table. Averages of two rounds.
+
+| | Proreus | HAProxy, 5 threads | HAProxy, 1 thread |
+|---|---|---|---|
+| CPU in 60 s with 3 idle connections | 50 ms | 345 ms | 365 ms |
+| Memory (RSS) | 6.7 MB | 24.7 MB | 22.6 MB |
+| Memory with 1,000 idle connections | 8.7 MB | 29.0 MB | 26.9 MB |
+| Median latency of a 1 KiB request | 97 µs | 102 µs | 105 µs |
+| New connections per second | 21,400 | 18,800 | 20,100 |
+| Bulk transfer of 16 GiB, CPU | 6,200 MiB/s, 2.0 s | 7,800 MiB/s, 5.3 s | 2,400 MiB/s, 4.6 s |
+| The same with `option splice-auto` | – | 15,000 MiB/s, 1.3 s | 8,400 MiB/s, 1.1 s |
+
+With `splice`, which moves data without copying it through the process, HAProxy is clearly better at bulk transfer. Node clients rarely transfer much, so Proreus does not use it for now.
+
+HAProxy was not tuned for low memory use. It does not follow the EndpointSlice either: its server list has to be changed whenever a CP node is added or removed.
+
 ## Lab results for Proreus (2026-12-21)
 
 Same environment as below. Proreus ran on all 6 nodes as a systemd service, deployed by hand, and took over kubelet everywhere plus controller-manager and scheduler on the CP nodes. "Lease gap" is the longest time between two renewals of a node's Lease; about 11 seconds is normal.

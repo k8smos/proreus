@@ -21,6 +21,9 @@ async fn main() -> Result<()> {
         ["bulk", addr, connections, mebibytes] => {
             client::bulk(addr, number(connections)?, number(mebibytes)?).await
         }
+        ["busy", addr, downloads, seconds] => {
+            client::busy(addr, number(downloads)?, duration(seconds)?).await
+        }
         ["churn", addr, workers, connections] => {
             client::churn(addr, number(workers)?, number(connections)?).await
         }

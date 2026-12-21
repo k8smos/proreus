@@ -42,7 +42,7 @@ Improve names and split functions before explaining code in a comment.
 
 ## Performance
 
-Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `just bench`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman.
+Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `just bench`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman, with more than 2 GB of memory for the build.
 
 ## Commits
 

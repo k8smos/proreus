@@ -29,28 +29,51 @@ pub async fn latency(addr: &str, requests: usize) -> Result<()> {
 pub async fn bulk(addr: &str, connections: usize, mebibytes: usize) -> Result<()> {
     let start = Instant::now();
     run_concurrently(connections, addr, move |addr| async move {
-        let expected = u64::try_from(mebibytes)? << 20;
-        let mut stream = connect(&addr).await?;
-        stream.write_u8(BULK).await?;
-        stream.write_u64(expected).await?;
-        let mut buffer = vec![0; 256 * 1024];
-        let mut received = 0;
-        loop {
-            let size = stream.read(&mut buffer).await?;
-            if size == 0 {
-                break;
-            }
-            received += u64::try_from(size)?;
-        }
-        ensure!(
-            received == expected,
-            "received {received} of {expected} bytes"
-        );
+        download(&addr, u64::try_from(mebibytes)? << 20).await?;
         Ok(Vec::new())
     })
     .await?;
     let rate = (connections * mebibytes) as f64 / start.elapsed().as_secs_f64();
     println!("bulk {rate:.0} MiB/s");
+    Ok(())
+}
+
+/// Sends a 1 KiB request every 2 ms while `downloads` other connections transfer at full speed.
+pub async fn busy(addr: &str, downloads: usize, length: Duration) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for _ in 0..downloads {
+        let addr = addr.to_string();
+        tasks.spawn(async move { download(&addr, u64::MAX >> 1).await });
+    }
+    time::sleep(Duration::from_millis(500)).await;
+
+    let start = Instant::now();
+    let mut stream = connect(addr).await?;
+    let mut samples = Vec::new();
+    while start.elapsed() < length {
+        samples.push(echo(&mut stream, &mut [b'E'; 1024]).await?);
+        time::sleep(Duration::from_millis(2)).await;
+    }
+    ensure!(tasks.try_join_next().is_none(), "a download ended early");
+    println!("busy {}", percentiles(samples));
+    Ok(())
+}
+
+/// Downloads `bytes` and throws them away.
+async fn download(addr: &str, bytes: u64) -> Result<()> {
+    let mut stream = connect(addr).await?;
+    stream.write_u8(BULK).await?;
+    stream.write_u64(bytes).await?;
+    let mut buffer = vec![0; 256 * 1024];
+    let mut received = 0;
+    loop {
+        let size = stream.read(&mut buffer).await?;
+        if size == 0 {
+            break;
+        }
+        received += u64::try_from(size)?;
+    }
+    ensure!(received == bytes, "received {received} of {bytes} bytes");
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -61,6 +61,10 @@ pub async fn run(directory: &Path, addrs: &[&str]) -> Result<()> {
 fn write_certificates(directory: &Path, ips: &[&str]) -> Result<TlsAcceptor> {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // OpenSSL takes a certificate for self-signed if it has the name of its issuer.
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "bench CA");
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
     fs::write(directory.join("ca.crt"), ca.pem())?;
 
