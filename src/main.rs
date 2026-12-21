@@ -16,11 +16,24 @@ usage: proreus [CONFIG_FILE]                run the proxy
        proreus install [--seed ADDRESS]...  install it as a service and take over this node
        proreus uninstall                    restore this node and remove the service
        proreus enable kube-proxy            make kube-proxy use proreus, on all nodes
-       proreus disable kube-proxy           restore kube-proxy, on all nodes";
+       proreus disable kube-proxy           restore kube-proxy, on all nodes
+       proreus --help | --version";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    match args.as_slice() {
+        ["--help"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        ["--version"] => {
+            println!("proreus {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

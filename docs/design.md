@@ -23,11 +23,12 @@ The first version includes:
 - All nodes of a kubeadm cluster (CP and worker nodes), running as a systemd service, see [ADR-0004](./adr/0004-all-nodes-dedicated-port.md)
 - HA and load balancing from nodes to kube-apiserver
 - Automatic takeover of kubelet, and of kube-controller-manager and kube-scheduler on CP nodes
+- A command that switches kube-proxy
 
 It does not include:
 
 - An entry point for external `kubectl`, CI or joining nodes; these keep using the cluster endpoint (a router, load balancer, VIP or DNS)
-- Automatic configuration of kube-proxy or Cilium (documentation only)
+- Automatic configuration of Cilium (documentation only)
 - A command that generates the discovery file
 - DNS SRV, a static Pod mode, deb/rpm packages, issuing or rotating dedicated certificates
 
