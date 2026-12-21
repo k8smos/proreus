@@ -1,0 +1,51 @@
+# Contributing
+
+Everything in this repository is in English: code, logs, documentation and commit messages.
+
+## Checks
+
+Run `just check` before every commit. It needs `just` and `cargo-deny`, and it must pass without warnings.
+
+It enforces, among others:
+
+- No `unsafe` code.
+- No `unwrap()` outside tests. Use `expect()` only for what cannot fail, with the reason as its message.
+- No dependencies with known vulnerabilities or licenses that are not listed in `deny.toml`.
+
+## Style
+
+Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html), except for rules marked for a single codebase, such as Chrome or Fuchsia. Where this file is stricter, it wins.
+
+The tools do not check these rules, so watch for them:
+
+- A `use` statement imports from one module only.
+- Types are imported and used by name. Functions of other modules are called with their module: `time::sleep()`.
+- Traits that are only needed for their methods are imported inside the function that uses them.
+
+Use the terms in [GLOSSARY.md](GLOSSARY.md), in code as well as in documentation.
+
+## Comments
+
+Improve names and split functions before explaining code in a comment.
+
+| What to explain | Where |
+|---|---|
+| Why the design is this way | [docs/design.md](docs/design.md), or an ADR in [docs/adr](docs/adr) if the decision is hard to reverse |
+| What an item does, and its limits | A doc comment (`///` or `//!`), if it says more than the name and signature |
+| Why a line that looks wrong is right | A `//` comment. This is its only use. |
+
+## Design and tests
+
+- Keep decisions apart from network and time, so that they can be tested alone, like `src/pool.rs`.
+- Start a bug fix with a test that fails because of the bug.
+- Explain in the commit message why a new dependency is needed.
+
+## Performance
+
+Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `just bench`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman.
+
+## Commits
+
+Use [Conventional Commits](https://www.conventionalcommits.org/), for example `feat: watch the API server list`.
+
+Once the repository is on GitHub, `main` only changes through pull requests that pass CI. Until then, commit directly.

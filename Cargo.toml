@@ -1,5 +1,6 @@
 [workspace]
-exclude = ["bench", "target"]
+members = ["bench"]
+exclude = ["target"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

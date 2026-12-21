@@ -1,0 +1,17 @@
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+description = "Simulated API servers and clients for measuring proreus"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
