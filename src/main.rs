@@ -1,38 +1,58 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Policy, Pool};
-use proreus::{discovery, health, logging, proxy};
+use proreus::{discovery, health, install, logging, proxy};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
 
-const DEFAULT_CONFIG: &str = "/etc/proreus/config.toml";
+const USAGE: &str = "\
+usage: proreus [CONFIG_FILE]                run the proxy
+       proreus install [--seed ADDRESS]...  install it as a service and take over this node
+       proreus uninstall                    restore this node and remove the service";
 
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let path = args.next().map_or(DEFAULT_CONFIG.into(), PathBuf::from);
-    if args.next().is_some() {
-        bail!("usage: proreus [CONFIG_FILE]");
-    }
-    let config = Config::load(&path)?;
-    let level: Level = config.log_level.parse().context("invalid `log_level`")?;
-    logging::init(level, config.log_format);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("installed only once");
-
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(run(config))
+        .build()?;
+
+    match args.as_slice() {
+        ["install", options @ ..] => runtime.block_on(install::install(&parse_seeds(options)?)),
+        ["uninstall"] => runtime.block_on(install::uninstall()),
+        [] => runtime.block_on(run(install::CONFIG)),
+        [path] if !path.starts_with('-') => runtime.block_on(run(path)),
+        _ => bail!("{USAGE}"),
+    }
 }
 
-async fn run(config: Config) -> Result<()> {
+fn parse_seeds(options: &[&str]) -> Result<Vec<String>> {
+    let (pairs, []) = options.as_chunks::<2>() else {
+        bail!("{USAGE}");
+    };
+    pairs
+        .iter()
+        .map(|[name, value]| {
+            ensure!(*name == "--seed", "{USAGE}");
+            Ok(value.to_string())
+        })
+        .collect()
+}
+
+async fn run(path: &str) -> Result<()> {
+    let config = Config::load(Path::new(path))?;
+    let level: Level = config.log_level.parse().context("invalid `log_level`")?;
+    logging::init(level, config.log_format);
+
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;

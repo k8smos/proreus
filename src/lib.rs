@@ -1,8 +1,11 @@
+mod component;
 pub mod config;
 mod copy;
 pub mod credentials;
 pub mod discovery;
 pub mod health;
+pub mod install;
+mod kubeconfig;
 pub mod logging;
 pub mod pool;
 pub mod proxy;

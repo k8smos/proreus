@@ -1,6 +1,6 @@
 # Proreus design
 
-Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); `install`, `uninstall`, the takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); `install` and `uninstall` have been tested in a kind cluster with one CP node and one worker. The takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Problem
 
@@ -161,29 +161,31 @@ The whole cluster shares it, so it cannot hold a different address for each kind
 
 ## Installing and removing
 
-Proreus is a single binary. `proreus install`:
+Proreus is a single binary. It is not copied: the service runs it from where it is, so put it in its final place first. `proreus install [--seed ADDRESS]...`:
 
-1. Checks that the port of the local endpoint is free, and stops if not.
-2. Installs and starts the systemd service, and checks that the API server can be reached through the local endpoint.
-3. Backs up and changes `kubelet.conf`.
-4. Restarts kubelet and checks that the node stays `Ready`.
-5. On a CP node, handles the scheduler and then controller-manager: back up, change the kubeconfig, restart the static Pod, and wait until it works before going on.
+1. Creates `/etc/proreus/config.toml`, unless it exists.
+2. Checks that the port of the local endpoint is free, then installs and starts the systemd service.
+3. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here.
+4. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also be `Ready`.
 
-If a step fails, everything is restored. CP nodes should be done one at a time. The installer only changes its own node, never ConfigMaps of the cluster.
+"Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because kubelet may bypass Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
+
+If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
+
+CP nodes should be done one at a time. The installer only changes its own node, never the cluster. It warns when `deploy/rbac.yaml` has not been applied.
 
 `proreus uninstall`:
 
-1. Decides which address to restore: `server` and `tls-server-name` from the backup, or without one (for example after joining with a discovery file) the address in `cluster-info`.
-2. Checks that this address can be reached and passes TLS verification. If not, it stops without changing anything.
-3. Restores only `server` and `tls-server-name` in `kubelet.conf`. It does not put the whole backup back, which would lose later changes.
-4. Restarts kubelet. On a CP node, it then restores `controller-manager.conf` and `scheduler.conf` in the same way and restarts the static Pods.
-5. Stops and removes Proreus only after the node is `Ready` and all components work again.
+1. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
+2. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
+3. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
+4. Removes the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file and the binary stay.
 
 Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
-`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. An example service is provided for:
+`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
 - **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and take over after joining with `postKubeadmCommands`.
@@ -237,7 +239,7 @@ A takeover that is no longer in place at startup is logged as a warning.
 
 On a kubeadm cluster with 3 CP nodes and 2 workers:
 
-Checked items passed in the lab, on container nodes running Debian.
+Checked items passed in the lab or in a kind cluster, on container nodes running Debian.
 
 - [x] Workers stay `Ready` when any CP node loses power or its API server stops
 - [x] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
@@ -248,7 +250,7 @@ Checked items passed in the lab, on container nodes running Debian.
 - [x] With outdated seeds, Proreus still connects after a restart, using the saved list
 - [x] After kubelet's certificate is rotated, the watch goes on or recovers by itself
 - [ ] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
-- [ ] `uninstall` stops without changing the node when the address to restore cannot be reached
+- [x] `uninstall` stops without changing the node when the address to restore cannot be reached
 - [ ] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
 - [ ] When `kubelet.conf` was changed back, Proreus logs a warning at startup
 - [x] Proreus works when deployed with only files and a service, without `install`

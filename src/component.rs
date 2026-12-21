@@ -1,0 +1,229 @@
+//! The node clients that proreus takes over: restarting them, and proving that they are connected.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use tokio::time;
+
+/// A static Pod that crashed before may only restart after a back-off.
+const RESTART_LIMIT: Duration = Duration::from_secs(180);
+/// A connection that fails TLS or authentication does not live this long.
+const STABLE: Duration = Duration::from_secs(10);
+
+/// A process that reaches the API server through its own kubeconfig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Component {
+    Kubelet,
+    Scheduler,
+    ControllerManager,
+}
+
+impl Component {
+    /// The components on this node, in the order to take them over.
+    pub fn on_this_node() -> Vec<Self> {
+        [Self::Kubelet, Self::Scheduler, Self::ControllerManager]
+            .into_iter()
+            .filter(|component| component.kubeconfig().exists())
+            .collect()
+    }
+
+    pub fn kubeconfig(self) -> PathBuf {
+        Path::new("/etc/kubernetes").join(self.file_name())
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Kubelet => "kubelet.conf",
+            Self::Scheduler => "scheduler.conf",
+            Self::ControllerManager => "controller-manager.conf",
+        }
+    }
+
+    pub fn process(self) -> &'static str {
+        match self {
+            Self::Kubelet => "kubelet",
+            Self::Scheduler => "kube-scheduler",
+            Self::ControllerManager => "kube-controller-manager",
+        }
+    }
+
+    pub fn is_running(self) -> bool {
+        !self.pids().is_empty()
+    }
+
+    /// Whether the component is connected to `server` right now.
+    pub fn is_connected(self, server: SocketAddr) -> Result<bool> {
+        let connected = established(&fs::read_to_string("/proc/self/net/tcp")?, &[server]);
+        let mut open = self.pids().into_iter().flat_map(sockets);
+        Ok(open.any(|inode| connected.contains(&inode)))
+    }
+
+    /// Restarts the component and waits until it holds a connection to one of `servers`.
+    pub async fn restart(self, servers: &[SocketAddr]) -> Result<()> {
+        let old = self.pids();
+        if self == Self::Kubelet {
+            systemctl(&["restart", "kubelet"])?;
+        } else {
+            // kubelet starts a static Pod's container again when its process ends.
+            for pid in &old {
+                run("kill", &[&pid.to_string()])?;
+            }
+        }
+        self.wait_until_connected(&old, servers).await
+    }
+
+    async fn wait_until_connected(self, old: &HashSet<u32>, servers: &[SocketAddr]) -> Result<()> {
+        let deadline = Instant::now() + RESTART_LIMIT;
+        let mut since: HashMap<u64, Instant> = HashMap::new();
+        while Instant::now() < deadline {
+            let table = fs::read_to_string("/proc/self/net/tcp")?;
+            let connected = established(&table, servers);
+            let current: HashSet<u64> = self
+                .pids()
+                .difference(old)
+                .flat_map(|&pid| sockets(pid))
+                .filter(|inode| connected.contains(inode))
+                .collect();
+            since.retain(|inode, _| current.contains(inode));
+            for inode in current {
+                since.entry(inode).or_insert_with(Instant::now);
+            }
+            if since.values().any(|start| start.elapsed() >= STABLE) {
+                return Ok(());
+            }
+            time::sleep(Duration::from_secs(1)).await;
+        }
+        bail!(
+            "{} did not keep a connection to {servers:?} within {} s",
+            self.process(),
+            RESTART_LIMIT.as_secs()
+        )
+    }
+
+    /// The component's processes in this network namespace, which leaves out
+    /// those of clusters that run in containers on this machine.
+    fn pids(self) -> HashSet<u32> {
+        let network = fs::read_link("/proc/self/ns/net").ok();
+        let argument = format!("--kubeconfig={}", self.kubeconfig().display());
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return HashSet::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter(|pid| {
+                fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|cmdline| is_component(&cmdline, self.process(), &argument))
+                    && fs::read_link(format!("/proc/{pid}/ns/net")).ok() == network
+            })
+            .collect()
+    }
+}
+
+fn is_component(cmdline: &[u8], process: &str, argument: &str) -> bool {
+    let mut arguments = cmdline.split(|&byte| byte == 0);
+    let program = arguments.next().unwrap_or_default();
+    program.rsplit(|&byte| byte == b'/').next() == Some(process.as_bytes())
+        && arguments.any(|other| other == argument.as_bytes())
+}
+
+/// The inodes of the sockets that a process has open.
+fn sockets(pid: u32) -> Vec<u64> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let target = fs::read_link(entry.path()).ok()?;
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            inode.parse().ok()
+        })
+        .collect()
+}
+
+/// The inodes of established connections to `servers`, from `/proc/net/tcp`.
+fn established(table: &str, servers: &[SocketAddr]) -> HashSet<u64> {
+    const ESTABLISHED: &str = "01";
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let connected =
+                *fields.get(3)? == ESTABLISHED && servers.contains(&parse_address(fields.get(2)?)?);
+            connected.then(|| fields.get(9)?.parse().ok())?
+        })
+        .collect()
+}
+
+/// Parses an address such as `0100007F:198F`, whose IP is in the byte order of the machine.
+fn parse_address(text: &str) -> Option<SocketAddr> {
+    let (ip, port) = text.split_once(':')?;
+    let ip = Ipv4Addr::from(u32::from_str_radix(ip, 16).ok()?.to_ne_bytes());
+    Some((ip, u16::from_str_radix(port, 16).ok()?).into())
+}
+
+pub fn systemctl(arguments: &[&str]) -> Result<()> {
+    run("systemctl", arguments)
+}
+
+fn run(program: &str, arguments: &[&str]) -> Result<()> {
+    let command = format!("{program} {}", arguments.join(" "));
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("running {command}"))?;
+    ensure!(
+        output.status.success(),
+        "{command} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_a_component() {
+        let argument = "--kubeconfig=/etc/kubernetes/scheduler.conf";
+        let matches = |cmdline: &str| {
+            let cmdline = cmdline.replace(' ', "\0") + "\0";
+            is_component(cmdline.as_bytes(), "kube-scheduler", argument)
+        };
+        assert!(matches(&format!(
+            "kube-scheduler --leader-elect=true {argument}"
+        )));
+        assert!(matches(&format!(
+            "/usr/local/bin/kube-scheduler {argument}"
+        )));
+        assert!(!matches("kube-scheduler --kubeconfig=/etc/other.conf"));
+        assert!(!matches(&format!("grep kube-scheduler {argument}")));
+        assert!(!matches(""));
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn finds_established_connections() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:198F 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1
+   1: 0100007F:B1A2 0100007F:198F 01 00000000:00000000 00:00000000 00000000     0        0 101 1
+   2: 0100007F:B1A3 0100007F:198F 06 00000000:00000000 00:00000000 00000000     0        0 0 1
+   3: 0401A8C0:B1A4 0101A8C0:192B 01 00000000:00000000 00:00000000 00000000     0        0 103 1
+";
+        let find = |server: &str| established(table, &[server.parse().unwrap()]);
+        assert_eq!(find("127.0.0.1:6543"), HashSet::from([101]));
+        assert_eq!(find("192.168.1.1:6443"), HashSet::from([103]));
+        assert!(find("192.168.1.2:6443").is_empty());
+    }
+}
