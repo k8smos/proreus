@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Policy, Pool};
-use proreus::{discovery, health, install, logging, metrics, proxy, takeover};
+use proreus::{discovery, health, install, kube_proxy, logging, metrics, proxy, takeover};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -14,7 +14,9 @@ use tracing::{Level, info};
 const USAGE: &str = "\
 usage: proreus [CONFIG_FILE]                run the proxy
        proreus install [--seed ADDRESS]...  install it as a service and take over this node
-       proreus uninstall                    restore this node and remove the service";
+       proreus uninstall                    restore this node and remove the service
+       proreus enable kube-proxy            make kube-proxy use proreus, on all nodes
+       proreus disable kube-proxy           restore kube-proxy, on all nodes";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +32,8 @@ fn main() -> Result<()> {
     match args.as_slice() {
         ["install", options @ ..] => runtime.block_on(install::install(&parse_seeds(options)?)),
         ["uninstall"] => runtime.block_on(install::uninstall()),
+        ["enable", "kube-proxy"] => runtime.block_on(kube_proxy::enable()),
+        ["disable", "kube-proxy"] => runtime.block_on(kube_proxy::disable()),
         [] => runtime.block_on(run(install::CONFIG)),
         [path] if !path.starts_with('-') => runtime.block_on(run(path)),
         _ => bail!("{USAGE}"),

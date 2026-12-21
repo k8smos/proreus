@@ -131,6 +131,17 @@ This works for all clusters and both kinds of node. kubelet only writes `kubelet
 
 On a CP node, `kubelet.conf` points at the local API server by default. `kubeadm upgrade` only changes it if `server` equals the cluster endpoint (according to the source code), so it does not undo the takeover. Renewing the certificates in `controller-manager.conf` and `scheduler.conf` also keeps their `server` (according to the source code; to be tested).
 
+### New clusters
+
+Proreus can be used from the start, before the CNI plugin is installed:
+
+- **With kube-proxy**: `kubeadm init`, `proreus install`, `proreus enable kube-proxy`, then the CNI plugin.
+- **With Cilium instead of kube-proxy**: `kubeadm init --skip-phases=addon/kube-proxy` with `127.0.0.1` in `certSANs`, `proreus install`, then Cilium with the values in [Cilium](#cilium).
+
+Every further node: `kubeadm join`, then `proreus install`.
+
+There is no command that does all of this, because the options of `kubeadm init` and the CNI plugin are the user's choice.
+
 ### Optional: workers join with a discovery file (to be tested in the lab)
 
 The node uses the local endpoint from the very start. This requires API server certificates that contain `127.0.0.1`, because kubeadm does not keep the `tls-server-name` of the file.
@@ -169,26 +180,28 @@ Proreus is a single binary. It is not copied: the service runs it from where it 
 2. Checks that the port of the local endpoint is free, then installs and starts the systemd service.
 3. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here.
 4. Checks that kubelet's credentials may read the API server list. If this is forbidden on a CP node, it applies `deploy/rbac.yaml` with `/etc/kubernetes/admin.conf`. On a worker, it only prints a warning.
-5. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also be `Ready`.
+5. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also renew its Lease, and be `Ready` if it was before. A new cluster without a CNI plugin is not.
+6. Records the local endpoint on the Node object, in the annotation `proreus/listen`. `proreus enable kube-proxy` needs it.
 
 "Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because kubelet may bypass Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
 
 If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
 
-Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
+Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions and the annotation, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
 
 `proreus uninstall`:
 
-1. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
-2. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
-3. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
-4. Removes the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
+1. Stops without changing anything while kube-proxy is configured to use Proreus, or another program such as the Cilium agent is connected to it.
+2. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
+3. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
+4. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
+5. Removes the annotation, the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
 
 Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
-`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. This covers:
+`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. It does not include the annotation for `proreus enable kube-proxy` either: `kubectl annotate node NAME proreus/listen=127.0.0.1:6543`. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
 - **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and take over after joining with `postKubeadmCommands`.
@@ -219,12 +232,25 @@ For the name:
 - Do not use `kubernetes.default.svc`: `/etc/hosts` also affects hostNetwork Pods.
 - Do not use `.local`, which is reserved for mDNS.
 
-## Other components (documentation only)
+## Other components
 
-kube-proxy and Cilium share one configuration across the cluster, so they can only be switched once **all nodes**, including CP nodes, have Proreus. After that, new nodes need Proreus to work at all.
+kube-proxy and Cilium share one configuration across the cluster, so they can only be switched once **all nodes**, including CP nodes, have Proreus. After that, a new node only works once it has Proreus too: until then, its kube-proxy or Cilium agent fails and tries again.
 
-- **kube-proxy**: an administrator changes `server` in the `kube-proxy` ConfigMap to `https://127.0.0.1:6543`, sets `tls-server-name: kubernetes`, and restarts the DaemonSet with a rolling restart. kubeadm generates it again from `controlPlaneEndpoint`, so check it after every upgrade.
-- **Cilium**: set `k8sServiceHost=127.0.0.1` and `k8sServicePort=6543`. The certificates probably need to contain `127.0.0.1` (to be tested). In an existing cluster, update `certSANs` in `kubeadm-config` and then issue the API server certificates again, one node at a time.
+### kube-proxy
+
+`proreus enable kube-proxy`, run once on a CP node:
+
+1. Checks that every node has the annotation `proreus/listen` with the same address, and that no node has stopped responding.
+2. Changes `server` and `tls-server-name` in the `kube-proxy` ConfigMap, and keeps the original in an annotation.
+3. Restarts the DaemonSet node by node, then checks that kube-proxy on this node is connected to Proreus. If not, everything is restored.
+
+`proreus disable kube-proxy` restores the original address in the same way. Both can be run again after an interruption.
+
+kubeadm has no setting for this address. It always writes `controlPlaneEndpoint` into the ConfigMap, also during `kubeadm upgrade`, so run `enable` again after every upgrade. Its patches for kube-proxy (from 1.37) only change the DaemonSet.
+
+### Cilium
+
+Set `k8sServiceHost=127.0.0.1` and `k8sServicePort=6543`. There is no command for this, because Cilium is usually installed with Helm, which would overwrite the change. The certificates probably need to contain `127.0.0.1` (to be tested). In an existing cluster, update `certSANs` in `kubeadm-config` and then issue the API server certificates again, one node at a time.
 
 ## Observability
 
@@ -250,11 +276,11 @@ A takeover that is no longer in place at startup is logged as a warning.
 
 On a kubeadm cluster with 3 CP nodes and 2 workers:
 
-Checked items passed in the lab or in a kind cluster, on container nodes running Debian.
+Checked items passed in the lab, in a kind cluster (both with container nodes running Debian) or on Debian VMs.
 
 - [x] Workers stay `Ready` when any CP node loses power or its API server stops
 - [x] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
-- [ ] After `kubeadm upgrade`, the takeover is still in place on all nodes, including controller-manager and scheduler
+- [x] After `kubeadm upgrade`, the takeover is still in place on all nodes, including controller-manager and scheduler
 - [ ] Existing connections survive a `/readyz` failure of less than 20 seconds, as long as the API server still answers. Without an answer, they are cut early on purpose, so that node clients reconnect elsewhere
 - [x] The backend list follows when a CP node is added or removed
 - [x] Workers recover by themselves after all CP nodes restart
@@ -262,7 +288,7 @@ Checked items passed in the lab or in a kind cluster, on container nodes running
 - [x] After kubelet's certificate is rotated, the watch goes on or recovers by itself
 - [ ] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
 - [x] `uninstall` stops without changing the node when the address to restore cannot be reached
-- [ ] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
+- [x] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
 - [x] When `kubelet.conf` was changed back, Proreus logs a warning at startup
 - [x] Proreus works when deployed with only files and a service, without `install`
 - [ ] All of the above passes on Debian and on Flatcar
@@ -338,6 +364,30 @@ Findings:
 - **Log flood, fixed**: with all API servers down, each worker logged about 2,000 failed connections in 2 minutes. These are now logged at the `debug` level.
 - `kubeadm upgrade node` installs kube-proxy again in a cluster that runs without it, unless told otherwise. This is not related to Proreus.
 
+### On virtual machines
+
+Proreus at commit `6477165` on 3 CP nodes and 1 worker: Debian 13, containerd 2.4.3, flannel and kube-proxy, installed with `proreus install`.
+
+| Test | Result |
+|---|---|
+| Worker, then a CP node rebooted | All components go through Proreus again |
+| All nodes rebooted at once | All nodes and Pods are ready about a minute after the last one is back |
+| `kubeadm upgrade` from 1.36.8 to 1.37.4, then to 1.38.0, without draining | The takeover stays in place on all nodes. The `kube-proxy` ConfigMap is reset each time |
+| Power of a CP node cut that is also the cluster endpoint | Dead connections are cut within about 25 seconds, the other nodes stay `Ready` |
+| kube-proxy pointed at `127.0.0.1:6543` in its ConfigMap | It connects through Proreus on all nodes, until the next `kubeadm upgrade` |
+| `proreus uninstall` on all nodes after the upgrades | All components use their original addresses. `kubelet.conf` is unchanged; the other files have new certificates from the upgrade |
+
+### In kind
+
+| Test | Result |
+|---|---|
+| New cluster without a CNI plugin: `install`, `enable kube-proxy`, then the CNI plugin | Works, all nodes become `Ready` |
+| New cluster with Cilium instead of kube-proxy, certificates with `127.0.0.1` | The Cilium agents connect through Proreus. A node without Proreus stays `NotReady` until `install`, then recovers |
+| A node joins after `enable kube-proxy` | Its kube-proxy fails until `install`, then recovers |
+| `enable` before all nodes have Proreus, `uninstall` while kube-proxy or Cilium use it | Refused, nothing is changed |
+| `enable` interrupted, repeated after `kubeadm init phase addon kube-proxy`, or failing | Completed, applied again, or restored |
+| `disable` | The ConfigMap has its original content |
+
 ## Lab results for the architecture (2026-12-21)
 
 Environment: 3 CP nodes and 3 workers created with tk8s, Kubernetes 1.37.4, Cilium 1.20.6 (replacing kube-proxy). These tests validated the architecture with local-apiserver-lb (commit `5aea32c`). **They are not tests of Proreus itself.** It was only installed on worker nodes, on `127.0.0.1:6443`, and some tests took over through `/etc/hosts`.
@@ -362,8 +412,7 @@ Effects on the implementation:
 
 Not tested yet:
 
-- Upgrades between versions, and adding CP nodes with new IPs
-- Configuring kube-proxy (the lab has none)
+- Adding CP nodes with new IPs
 - Whether Cilium really needs additional `certSANs` with `k8sServiceHost=127.0.0.1`
 - Joining with a discovery file
-- Rebooting real VMs, and Flatcar
+- Flatcar

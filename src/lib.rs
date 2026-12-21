@@ -1,3 +1,4 @@
+mod cluster;
 mod component;
 pub mod config;
 mod copy;
@@ -5,6 +6,7 @@ pub mod credentials;
 pub mod discovery;
 pub mod health;
 pub mod install;
+pub mod kube_proxy;
 mod kubeconfig;
 pub mod logging;
 pub mod metrics;

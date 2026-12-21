@@ -1,6 +1,6 @@
 //! The node clients that proreus takes over: restarting them, and proving that they are connected.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -105,31 +105,21 @@ impl Component {
         )
     }
 
-    /// The component's processes in this network namespace, which leaves out
-    /// those of clusters that run in containers on this machine.
     fn pids(self) -> HashSet<u32> {
-        let network = fs::read_link("/proc/self/ns/net").ok();
         let argument = format!("--kubeconfig={}", self.kubeconfig().display());
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return HashSet::new();
-        };
-        entries
-            .flatten()
-            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        local_pids()
+            .into_iter()
             .filter(|pid| {
                 fs::read(format!("/proc/{pid}/cmdline"))
                     .is_ok_and(|cmdline| is_component(&cmdline, self.process(), &argument))
-                    && fs::read_link(format!("/proc/{pid}/ns/net")).ok() == network
             })
             .collect()
     }
 }
 
 fn is_component(cmdline: &[u8], process: &str, argument: &str) -> bool {
-    let mut arguments = cmdline.split(|&byte| byte == 0);
-    let program = arguments.next().unwrap_or_default();
-    program.rsplit(|&byte| byte == b'/').next() == Some(process.as_bytes())
-        && arguments.any(|other| other == argument.as_bytes())
+    let mut arguments = cmdline.split(|&byte| byte == 0).skip(1);
+    program(cmdline) == process.as_bytes() && arguments.any(|other| other == argument.as_bytes())
 }
 
 /// The inodes of the sockets that a process has open.
@@ -170,6 +160,49 @@ fn parse_address(text: &str) -> Option<SocketAddr> {
     let (ip, port) = text.split_once(':')?;
     let ip = Ipv4Addr::from(u32::from_str_radix(ip, 16).ok()?.to_ne_bytes());
     Some((ip, u16::from_str_radix(port, 16).ok()?).into())
+}
+
+/// The names of other programs in this network namespace that are connected to
+/// `server`, such as kube-proxy or the Cilium agent.
+pub fn other_clients(server: SocketAddr) -> Result<Vec<String>> {
+    let connected = established(&fs::read_to_string("/proc/self/net/tcp")?, &[server]);
+    let mut names = BTreeSet::new();
+    for pid in local_pids() {
+        if sockets(pid).iter().any(|inode| connected.contains(inode)) {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            names.insert(String::from_utf8_lossy(program(&cmdline)).into_owned());
+        }
+    }
+    let own = [
+        "proreus",
+        Component::Kubelet.process(),
+        Component::Scheduler.process(),
+        Component::ControllerManager.process(),
+    ];
+    Ok(names
+        .into_iter()
+        .filter(|name| !own.contains(&name.as_str()))
+        .collect())
+}
+
+/// The processes in this network namespace, which leaves out those of clusters
+/// that run in containers on this machine.
+fn local_pids() -> Vec<u32> {
+    let network = fs::read_link("/proc/self/ns/net").ok();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| fs::read_link(format!("/proc/{pid}/ns/net")).ok() == network)
+        .collect()
+}
+
+/// The name of the program in a command line, without its directory.
+fn program(cmdline: &[u8]) -> &[u8] {
+    let path = cmdline.split(|&byte| byte == 0).next().unwrap_or_default();
+    path.rsplit(|&byte| byte == b'/').next().unwrap_or_default()
 }
 
 pub fn systemctl(arguments: &[&str]) -> Result<()> {

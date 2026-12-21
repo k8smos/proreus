@@ -87,7 +87,7 @@ pub fn endpoint(text: &str) -> Result<Endpoint> {
 
 /// Edits the lines instead of writing the parsed file, which could lose
 /// fields that the parser does not know.
-fn with_endpoint(text: &str, new: &Endpoint) -> Result<String> {
+pub fn with_endpoint(text: &str, new: &Endpoint) -> Result<String> {
     let mut result = String::new();
     for line in text.lines() {
         let field = line.trim_start();
@@ -104,6 +104,9 @@ fn with_endpoint(text: &str, new: &Endpoint) -> Result<String> {
             result += line;
             result.push('\n');
         }
+    }
+    if !text.ends_with('\n') {
+        result.pop();
     }
     ensure!(
         endpoint(&result).is_ok_and(|endpoint| endpoint == *new),
@@ -151,6 +154,10 @@ users:
         assert_eq!(changed.lines().count(), KUBELET_CONF.lines().count() + 1);
         assert_eq!(with_endpoint(&changed, &local()).unwrap(), changed);
         assert_eq!(with_endpoint(&changed, &original).unwrap(), KUBELET_CONF);
+
+        let no_newline = KUBELET_CONF.trim_end();
+        let changed = with_endpoint(no_newline, &local()).unwrap();
+        assert_eq!(with_endpoint(&changed, &original).unwrap(), no_newline);
     }
 
     #[test]

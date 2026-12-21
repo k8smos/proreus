@@ -9,30 +9,28 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use http::Request;
-use k8s_openapi::api::authentication::v1::SelfSubjectReview;
-use k8s_openapi::api::core::v1::{ConfigMap, Node};
+use k8s_openapi::api::coordination::v1::Lease;
+use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::{ListParams, PostParams};
-use kube::config::{AuthInfo, KubeConfigOptions, Kubeconfig};
+use kube::api::{ListParams, Patch, PatchParams};
 use kube::{Api, Client};
+use serde_json::json;
 use tokio::{net, time};
 
 use crate::component::{self, Component};
 use crate::config::Config;
-use crate::health::SERVER_NAME;
 use crate::kubeconfig::{self, Endpoint};
+use crate::{cluster, kube_proxy};
 
 pub const CONFIG: &str = "/etc/proreus/config.toml";
 const UNIT: &str = "/etc/systemd/system/proreus.service";
 const UNIT_TEXT: &str = include_str!("../deploy/proreus.service");
 const RBAC: &str = include_str!("../deploy/rbac.yaml");
-const ADMIN_KUBECONFIG: &str = "/etc/kubernetes/admin.conf";
 const UNIT_BINARY: &str = "/usr/local/bin/proreus";
 const STATE: &str = "/var/lib/proreus";
 /// Holds one file per component: where its kubeconfig pointed before the takeover.
 const ORIGINALS: &str = "/var/lib/proreus/original";
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const START_LIMIT: Duration = Duration::from_secs(30);
 const READY_LIMIT: Duration = Duration::from_secs(120);
 
@@ -77,7 +75,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
         config.listen.is_ipv4(),
         "the installer only supports an IPv4 `listen` address"
     );
-    let local = local_endpoint(config.listen);
+    let local = cluster::local_endpoint(config.listen);
 
     println!("Starting the service ...");
     let running = component::systemctl(&["is-active", "--quiet", "proreus"]).is_ok();
@@ -95,6 +93,8 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     wait_for_api(&kubelet, &local).await?;
     ensure_permission(&kubelet, &local).await?;
 
+    undo.was_ready = is_ready(&get_node(&kubelet, &local).await?);
+
     let components = Component::on_this_node();
     for component in &components {
         ensure!(
@@ -102,7 +102,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
             "{} is not running",
             component.process()
         );
-        user_name(&component.kubeconfig(), &local)
+        cluster::user_name(&component.kubeconfig(), &local)
             .await
             .with_context(|| {
                 format!("{} cannot use the API through proreus", component.process())
@@ -126,8 +126,19 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
         kubeconfig::write(&path, &local)?;
         component.restart(&[config.listen]).await?;
         if component == Component::Kubelet {
-            wait_until_ready(&path).await?;
+            wait_for_kubelet(&path, undo.was_ready).await?;
         }
+    }
+    mark_node(&kubelet, Some(config.listen)).await?;
+    if !undo.was_ready {
+        println!("The node is still not Ready, as before. Does it have a CNI plugin?");
+    }
+    if kube_proxy::endpoint(&kubelet, &local)
+        .await?
+        .is_some_and(|endpoint| endpoint != local)
+    {
+        println!("kube-proxy still bypasses proreus. Once all nodes have proreus, run");
+        println!("`proreus enable kube-proxy` on a CP node.");
     }
     Ok(())
 }
@@ -137,6 +148,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
 struct Undo {
     config: bool,
     service: bool,
+    was_ready: bool,
     components: Vec<(Component, Endpoint)>,
 }
 
@@ -149,7 +161,7 @@ impl Undo {
         }
         let mut failed = Vec::new();
         for (component, original) in self.components.iter().rev() {
-            if let Err(error) = restore(*component, original).await {
+            if let Err(error) = restore(*component, original, self.was_ready).await {
                 eprintln!("{} did not recover yet: {error:#}", component.process());
                 failed.push(component.process());
             }
@@ -175,7 +187,24 @@ impl Undo {
 /// The configuration file and the binary stay.
 pub async fn uninstall() -> Result<()> {
     let config = Config::load(Path::new(CONFIG))?;
-    let local = local_endpoint(config.listen);
+    let local = cluster::local_endpoint(config.listen);
+
+    let kubelet = Component::Kubelet.kubeconfig();
+    let mut was_ready = false;
+    if kubelet.exists() {
+        let endpoint = kubeconfig::read(&kubelet)?;
+        was_ready = is_ready(&get_node(&kubelet, &endpoint).await?);
+        ensure!(
+            kube_proxy::endpoint(&kubelet, &endpoint).await?.as_ref() != Some(&local),
+            "kube-proxy uses proreus: run `proreus disable kube-proxy` on a CP node first"
+        );
+    }
+    let others = component::other_clients(config.listen)?;
+    ensure!(
+        others.is_empty(),
+        "these programs still use proreus, change their API server address first: {}",
+        others.join(", ")
+    );
 
     let mut originals = Vec::new();
     for component in Component::on_this_node() {
@@ -194,13 +223,15 @@ pub async fn uninstall() -> Result<()> {
             "the original address of {} is unknown",
             component.process()
         );
-        user_name(&path, &original).await.with_context(|| {
-            format!(
-                "{} cannot use its original address {}; nothing was changed",
-                component.process(),
-                original.server
-            )
-        })?;
+        cluster::user_name(&path, &original)
+            .await
+            .with_context(|| {
+                format!(
+                    "{} cannot use its original address {}; nothing was changed",
+                    component.process(),
+                    original.server
+                )
+            })?;
         originals.push((component, original));
     }
 
@@ -210,9 +241,12 @@ pub async fn uninstall() -> Result<()> {
             component.process(),
             original.server
         );
-        restore(*component, original).await.context(
+        restore(*component, original, was_ready).await.context(
             "proreus is still running, so nothing is cut off: run `proreus uninstall` again",
         )?;
+    }
+    if kubelet.exists() {
+        mark_node(&kubelet, None).await?;
     }
     println!("Removing the service ...");
     remove_service()?;
@@ -221,13 +255,13 @@ pub async fn uninstall() -> Result<()> {
     Ok(())
 }
 
-async fn restore(component: Component, original: &Endpoint) -> Result<()> {
+async fn restore(component: Component, original: &Endpoint, was_ready: bool) -> Result<()> {
     let path = component.kubeconfig();
     kubeconfig::write(&path, original)?;
     let servers: Vec<SocketAddr> = net::lookup_host(original.host_and_port()?).await?.collect();
     component.restart(&servers).await?;
     if component == Component::Kubelet {
-        wait_until_ready(&path).await?;
+        wait_for_kubelet(&path, was_ready).await?;
     }
     Ok(())
 }
@@ -247,13 +281,6 @@ fn remove_dir(path: &Path) -> Result<()> {
     }
 }
 
-fn local_endpoint(listen: SocketAddr) -> Endpoint {
-    Endpoint {
-        server: format!("https://{listen}"),
-        tls_server_name: Some(SERVER_NAME.into()),
-    }
-}
-
 fn original_path(component: Component) -> PathBuf {
     Path::new(ORIGINALS)
         .join(component.file_name())
@@ -266,23 +293,9 @@ async fn original(component: Component, local: &Endpoint) -> Result<Endpoint> {
     let path = original_path(component);
     match fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => cluster_endpoint(local).await,
+        Err(error) if error.kind() == ErrorKind::NotFound => cluster::cluster_endpoint(local).await,
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
-}
-
-/// The address in `cluster-info`, which kubeadm only lets anonymous users read.
-async fn cluster_endpoint(local: &Endpoint) -> Result<Endpoint> {
-    let mut config = client_config(&Component::Kubelet.kubeconfig(), local).await?;
-    config.auth_info = AuthInfo::default();
-    let api = Api::<ConfigMap>::namespaced(Client::try_from(config)?, "kube-public");
-    let cluster_info = api
-        .get("cluster-info")
-        .await
-        .context("reading cluster-info")?;
-    let data = cluster_info.data.unwrap_or_default();
-    let text = data.get("kubeconfig").context("cluster-info is empty")?;
-    kubeconfig::endpoint(text).context("in cluster-info")
 }
 
 /// Uses the seeds, or else the address that kubelet uses now.
@@ -295,7 +308,7 @@ fn new_config(seeds: &[String], kubelet: &Endpoint) -> Result<String> {
     let text = format!("seeds = {seeds:?}\n");
     let config = Config::parse(&text)?;
     ensure!(
-        *kubelet != local_endpoint(config.listen) || seeds != [config.listen.to_string()],
+        *kubelet != cluster::local_endpoint(config.listen) || seeds != [config.listen.to_string()],
         "kubelet already uses the local endpoint: name the API servers with --seed"
     );
     Ok(text)
@@ -322,35 +335,10 @@ fn create(path: &Path, text: &str) -> Result<()> {
     write().with_context(|| format!("writing {}", path.display()))
 }
 
-/// Uses the identity in `path`, but connects to `endpoint`.
-async fn client_config(path: &Path, endpoint: &Endpoint) -> Result<kube::Config> {
-    let options = KubeConfigOptions::default();
-    let mut config =
-        kube::Config::from_custom_kubeconfig(Kubeconfig::read_from(path)?, &options).await?;
-    config.cluster_url = endpoint.server.parse()?;
-    config.tls_server_name = endpoint.tls_server_name.clone();
-    config.proxy_url = None;
-    config.connect_timeout = Some(REQUEST_TIMEOUT);
-    config.read_timeout = Some(REQUEST_TIMEOUT);
-    Ok(config)
-}
-
-/// Asks the API server who it thinks we are, which proves that the address,
-/// the server certificate and the client certificate all work.
-async fn user_name(path: &Path, endpoint: &Endpoint) -> Result<String> {
-    let client = Client::try_from(client_config(path, endpoint).await?)?;
-    let review = Api::<SelfSubjectReview>::all(client)
-        .create(&PostParams::default(), &SelfSubjectReview::default())
-        .await?;
-    let user = review.status.and_then(|status| status.user_info);
-    user.and_then(|user| user.username)
-        .context("the API server did not recognize the client certificate")
-}
-
 async fn wait_for_api(kubelet: &Path, endpoint: &Endpoint) -> Result<String> {
     let deadline = Instant::now() + START_LIMIT;
     loop {
-        let error = match user_name(kubelet, endpoint).await {
+        let error = match cluster::user_name(kubelet, endpoint).await {
             Ok(name) => return Ok(name),
             Err(error) => error,
         };
@@ -366,12 +354,12 @@ async fn wait_for_api(kubelet: &Path, endpoint: &Endpoint) -> Result<String> {
 /// Only a CP node has the administrator's credentials that this needs, so
 /// install proreus there first. Permissions that work already are not changed.
 async fn ensure_permission(kubelet: &Path, local: &Endpoint) -> Result<()> {
-    let client = Client::try_from(client_config(kubelet, local).await?)?;
+    let client = cluster::client(kubelet, local).await?;
     let Err(error) = list_api_servers(&client).await else {
         return Ok(());
     };
     let forbidden = matches!(&error, kube::Error::Api(status) if status.code == 403);
-    let admin = Path::new(ADMIN_KUBECONFIG);
+    let admin = Path::new(cluster::ADMIN_KUBECONFIG);
     if !forbidden || !admin.exists() {
         let reason = match error {
             kube::Error::Api(status) => status.message,
@@ -404,7 +392,7 @@ async fn list_api_servers(client: &Client) -> kube::Result<()> {
 
 /// The API server parses the YAML itself.
 async fn apply_rbac(admin: &Path, local: &Endpoint) -> Result<()> {
-    let client = Client::try_from(client_config(admin, local).await?)?;
+    let client = cluster::client(admin, local).await?;
     for (resource, manifest) in rbac_manifests()? {
         let path = format!(
             "/apis/rbac.authorization.k8s.io/v1/namespaces/default/{resource}/proreus?fieldManager=proreus"
@@ -422,22 +410,55 @@ fn rbac_manifests() -> Result<[(&'static str, &'static str); 2]> {
     Ok([("roles", role), ("rolebindings", binding)])
 }
 
-async fn wait_until_ready(kubelet: &Path) -> Result<()> {
+/// Waits until kubelet reports to the API again, and is `Ready` if it was before.
+async fn wait_for_kubelet(kubelet: &Path, was_ready: bool) -> Result<()> {
     let endpoint = kubeconfig::read(kubelet)?;
-    let user = wait_for_api(kubelet, &endpoint).await?;
-    let name = user
-        .strip_prefix("system:node:")
-        .with_context(|| format!("{user} is not a node"))?;
-    let client = Client::try_from(client_config(kubelet, &endpoint).await?)?;
-    let api = Api::<Node>::all(client);
+    let name = node_name(kubelet, &endpoint).await?;
+    let client = cluster::client(kubelet, &endpoint).await?;
+    let leases = Api::<Lease>::namespaced(client.clone(), "kube-node-lease");
+    let nodes = Api::<Node>::all(client);
+    let renewed_at = async || {
+        let lease = leases.get(&name).await.ok()?;
+        lease.spec?.renew_time
+    };
+
+    let before = renewed_at().await;
     let deadline = Instant::now() + READY_LIMIT;
     while Instant::now() < deadline {
-        if api.get(name).await.is_ok_and(|node| is_ready(&node)) {
+        time::sleep(Duration::from_secs(2)).await;
+        let reports = renewed_at().await.is_some_and(|time| Some(time) != before);
+        if reports && (!was_ready || nodes.get(&name).await.is_ok_and(|node| is_ready(&node))) {
             return Ok(());
         }
-        time::sleep(Duration::from_secs(2)).await;
     }
-    bail!("node {name} did not become Ready")
+    bail!("node {name} did not recover")
+}
+
+async fn node_name(kubelet: &Path, endpoint: &Endpoint) -> Result<String> {
+    let user = wait_for_api(kubelet, endpoint).await?;
+    let name = user.strip_prefix("system:node:");
+    Ok(name
+        .with_context(|| format!("{user} is not a node"))?
+        .into())
+}
+
+async fn get_node(kubelet: &Path, endpoint: &Endpoint) -> Result<Node> {
+    let name = node_name(kubelet, endpoint).await?;
+    let nodes = Api::<Node>::all(cluster::client(kubelet, endpoint).await?);
+    nodes.get(&name).await.context("reading this node")
+}
+
+/// Records on the Node object where proreus listens, or that it is gone.
+async fn mark_node(kubelet: &Path, listen: Option<SocketAddr>) -> Result<()> {
+    let endpoint = kubeconfig::read(kubelet)?;
+    let name = node_name(kubelet, &endpoint).await?;
+    let nodes = Api::<Node>::all(cluster::client(kubelet, &endpoint).await?);
+    let patch = json!({"metadata": {"annotations": {kube_proxy::NODE_MARK: listen}}});
+    nodes
+        .patch(&name, &PatchParams::default(), &Patch::Merge(patch))
+        .await
+        .context("marking this node")?;
+    Ok(())
 }
 
 fn is_ready(node: &Node) -> bool {
@@ -474,7 +495,7 @@ mod tests {
 
     #[test]
     fn needs_seeds_when_kubelet_already_uses_proreus() {
-        let kubelet = local_endpoint(([127, 0, 0, 1], 6543).into());
+        let kubelet = cluster::local_endpoint(([127, 0, 0, 1], 6543).into());
         assert!(new_config(&[], &kubelet).is_err());
         assert!(new_config(&["10.0.0.1".into()], &kubelet).is_ok());
     }
