@@ -1,3 +1,4 @@
+use std::future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Policy, Pool};
-use proreus::{discovery, health, install, logging, proxy, takeover};
+use proreus::{discovery, health, install, logging, metrics, proxy, takeover};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -75,13 +76,21 @@ async fn run(path: &str) -> Result<()> {
         config.listen,
     );
 
+    let metrics = async {
+        match config.metrics_listen {
+            Some(listen) => metrics::run(listen, pool.clone()).await,
+            None => future::pending().await,
+        }
+    };
+
     let mut terminate = unix::signal(SignalKind::terminate())?;
     let mut interrupt = unix::signal(SignalKind::interrupt())?;
     tokio::select! {
         () = loader.run() => {}
         () = discovery => {}
         () = health::run(pool.clone(), config.health, credentials) => {}
-        () = proxy::serve(listener, pool, config.connection) => {}
+        () = metrics => {}
+        () = proxy::serve(listener, pool.clone(), config.connection) => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

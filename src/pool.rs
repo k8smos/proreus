@@ -4,9 +4,9 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
@@ -35,6 +35,17 @@ pub struct Pool {
     policy: Policy,
     backends: Mutex<Vec<Backend>>,
     changed: Notify,
+    rejected: AtomicU64,
+    list_received_at: AtomicU64,
+}
+
+/// What the metrics show about a backend.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Status {
+    pub addr: SocketAddr,
+    pub healthy: bool,
+    pub connections: usize,
+    pub connect_failures: u64,
 }
 
 struct Backend {
@@ -43,6 +54,7 @@ struct Backend {
     health: Health,
     removed_at: Option<Instant>,
     connections: Arc<AtomicUsize>,
+    connect_failures: u64,
     /// Dropping the sender cuts every connection that holds a receiver.
     cut: watch::Sender<()>,
 }
@@ -92,6 +104,7 @@ impl Backend {
             health: Health::Healthy { failures: 0 },
             removed_at: None,
             connections: Arc::default(),
+            connect_failures: 0,
             cut: watch::Sender::new(()),
         }
     }
@@ -128,6 +141,8 @@ impl Pool {
             policy,
             backends: Mutex::default(),
             changed: Notify::new(),
+            rejected: AtomicU64::new(0),
+            list_received_at: AtomicU64::new(0),
         }
     }
 
@@ -191,6 +206,48 @@ impl Pool {
         let backends = self.lock();
         let backend = backends.iter().find(|b| b.addr == addr);
         backend.map_or(0, Backend::connections)
+    }
+
+    /// The backends in the current list, for metrics.
+    pub fn status(&self) -> Vec<Status> {
+        let backends = self.lock();
+        let listed = backends.iter().filter(|b| b.removed_at.is_none());
+        listed
+            .map(|b| Status {
+                addr: b.addr,
+                healthy: b.healthy(),
+                connections: b.connections(),
+                connect_failures: b.connect_failures,
+            })
+            .collect()
+    }
+
+    /// Counts a failed attempt to connect. This does not affect the health.
+    pub fn count_connect_failure(&self, addr: SocketAddr) {
+        if let Some(backend) = self.lock().iter_mut().find(|b| b.addr == addr) {
+            backend.connect_failures += 1;
+        }
+    }
+
+    /// Counts a connection that no backend could take.
+    pub fn count_rejected(&self) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    /// Records when the cluster sent the backend list.
+    pub fn set_list_received(&self, now: SystemTime) {
+        let since_epoch = now.duration_since(SystemTime::UNIX_EPOCH);
+        let seconds = since_epoch.map_or(0, |time| time.as_secs());
+        self.list_received_at.store(seconds, Ordering::Relaxed);
+    }
+
+    /// In seconds since the Unix epoch, 0 if the list has not been received.
+    pub fn list_received_at(&self) -> u64 {
+        self.list_received_at.load(Ordering::Relaxed)
     }
 
     /// Marks the backends that run on this node.

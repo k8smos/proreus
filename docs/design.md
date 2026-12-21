@@ -1,6 +1,6 @@
 # Proreus design
 
-Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); this includes `install` and `uninstall`. Metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); this includes `install` and `uninstall`. Metrics have been tested in a kind cluster. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Problem
 
@@ -230,11 +230,19 @@ kube-proxy and Cilium share one configuration across the cluster, so they can on
 
 Logs go to stdout, as text by default or as JSON with `log_format = "json"`. When stdout is the systemd journal, each line starts with its priority, so that `journalctl -p warning` works.
 
-Logs, and Prometheus metrics that only listen on loopback by default, cover at least:
+Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`, Proreus serves them at `/metrics`:
 
-- Health and number of connections of each backend
-- Number of failed connection attempts
-- When the backend list was last updated
+| Metric | Meaning |
+|---|---|
+| `proreus_backend_healthy{backend}` | 1 if the backend passes its health checks, otherwise 0 |
+| `proreus_backend_connections{backend}` | Connections that are forwarded to it now |
+| `proreus_backend_connect_failures_total{backend}` | Failed attempts to connect to it |
+| `proreus_rejected_connections_total` | Connections closed because no backend was reachable |
+| `proreus_backend_list_received_timestamp_seconds` | When the cluster last sent the backend list, 0 if it has not since the start. It only sends the list when it changes or when the watch starts again |
+
+- The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
+- Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.
+- The format is written without a library, because there are only a few plain numbers. Histograms, such as for latency, would be a reason to use one.
 
 A takeover that is no longer in place at startup is logged as a warning.
 

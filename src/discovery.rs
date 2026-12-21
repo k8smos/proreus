@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -111,6 +111,7 @@ async fn watch(
                 }
                 info!(?addrs, "received the API server list");
                 pool.update(&addrs, Instant::now());
+                pool.set_list_received(SystemTime::now());
                 saved.store(&addrs);
                 listed.notify_one();
             }

@@ -34,6 +34,7 @@ pub async fn serve(listener: TcpListener, pool: Arc<Pool>, options: Connection) 
 async fn forward(mut client: TcpStream, pool: Arc<Pool>, options: Arc<Connection>) {
     let Some((mut backend, mut lease)) = connect(&pool, &options).await else {
         debug!("closing a connection: no backend is reachable");
+        pool.count_rejected();
         return;
     };
     let _ = client.set_nodelay(true);
@@ -57,6 +58,7 @@ async fn connect(pool: &Pool, options: &Connection) -> Option<(TcpStream, Lease)
                 // Node clients retry in tight loops, and health checks already
                 // report which backends are down.
                 debug!(backend = %lease.addr(), "cannot connect: {error}");
+                pool.count_connect_failure(lease.addr());
                 tried.push(lease.addr());
             }
         }

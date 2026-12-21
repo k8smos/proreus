@@ -7,6 +7,7 @@ pub mod health;
 pub mod install;
 mod kubeconfig;
 pub mod logging;
+pub mod metrics;
 pub mod pool;
 pub mod proxy;
 mod saved_list;

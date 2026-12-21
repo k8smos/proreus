@@ -12,6 +12,8 @@ use crate::logging::LogFormat;
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
+    /// Metrics are off without it.
+    pub metrics_listen: Option<SocketAddr>,
     pub seeds: Vec<String>,
     #[serde(default = "default_kubeconfig")]
     pub kubeconfig: PathBuf,
@@ -117,6 +119,10 @@ impl Config {
             config.listen.ip().is_loopback(),
             "`listen` must be a loopback address"
         );
+        ensure!(
+            config.metrics_listen != Some(config.listen),
+            "`metrics_listen` must differ from `listen`"
+        );
         let h = &config.health;
         ensure!(
             h.interval_ms > 0 && h.all_unhealthy_interval_ms > 0 && h.timeout_ms > 0,
@@ -151,6 +157,7 @@ mod tests {
             "seeds = []",
             "seeds = ['a']\nlisten = '0.0.0.0:6543'",
             "seeds = ['a']\ntypo = 1",
+            "seeds = ['a']\nmetrics_listen = '127.0.0.1:6543'",
             "seeds = ['a']\n[health]\nfailure_threshold = 0",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
