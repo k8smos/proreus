@@ -12,7 +12,7 @@ wildcard_imports = "deny"
 
 [package]
 name = "proreus"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 description = "Node-local API server load balancer for Kubernetes"
 license = "Apache-2.0"
