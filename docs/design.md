@@ -1,6 +1,6 @@
 # Proreus design
 
-Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. Nothing has been tested on a real cluster yet; `install`, `uninstall`, the takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+Status: the design is settled, and the project is a proof of concept. Forwarding, health checks, backend selection, cutting connections, the EndpointSlice watch and the saved list are implemented. They have been tested in the lab, see [Lab results](#lab-results-for-proreus-2026-12-21); `install`, `uninstall`, the takeover check and metrics do not exist yet. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Problem
 
@@ -95,7 +95,7 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - An unhealthy backend gets no new connections. What happens to its existing ones depends on the cause:
   - **No HTTP answer** (connection refused, timeout): cut them at once, so that node clients reconnect.
   - **An answer, but `/readyz` fails**: keep them, and cut them if the backend has not recovered after 30 seconds. This avoids mass reconnects while an API server is briefly unstable.
-- A backend that leaves the list gets no new connections. Its existing ones are cut if it has not returned after 30 seconds, so that a brief change of the list causes no reconnects.
+- A backend that leaves the list gets no new connections. Its existing ones are cut if it has not returned after 30 seconds, so that a brief change of the list causes no reconnects. Health checks go on during that time, so that connections to a dead backend are still cut at once.
 - Forwarded connections set `TCP_USER_TIMEOUT` to 30 seconds: a connection is closed when sent data stays unacknowledged for that long. This covers network failures that health checks do not see.
 - When no backend is healthy, fail open: keep forwarding and cut nothing. A CP node still tries its local backend first. Once a backend recovers, connections to the ones that are still unhealthy are cut.
 - When the cause of a failure changes, the latest health check decides.
@@ -223,6 +223,8 @@ kube-proxy and Cilium share one configuration across the cluster, so they can on
 
 ## Observability
 
+Logs go to stdout, as text by default or as JSON with `log_format = "json"`. When stdout is the systemd journal, each line starts with its priority, so that `journalctl -p warning` works.
+
 Logs, and Prometheus metrics that only listen on loopback by default, cover at least:
 
 - Health and number of connections of each backend
@@ -235,19 +237,21 @@ A takeover that is no longer in place at startup is logged as a warning.
 
 On a kubeadm cluster with 3 CP nodes and 2 workers:
 
-- [ ] Workers stay `Ready` when any CP node loses power or its API server stops
-- [ ] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
+Checked items passed in the lab, on container nodes running Debian.
+
+- [x] Workers stay `Ready` when any CP node loses power or its API server stops
+- [x] When only the API server of a CP node stops, that node stays `Ready` and its controller-manager and scheduler keep working; new connections return to the local backend after it recovers
 - [ ] After `kubeadm upgrade`, the takeover is still in place on all nodes, including controller-manager and scheduler
 - [ ] Existing connections survive a brief `/readyz` failure (under 30 seconds)
-- [ ] The backend list follows when a CP node is added or removed
-- [ ] Workers recover by themselves after all CP nodes restart
-- [ ] With outdated seeds, Proreus still connects after a restart, using the saved list
-- [ ] After kubelet's certificate is rotated, the watch goes on or recovers by itself
+- [x] The backend list follows when a CP node is added or removed
+- [x] Workers recover by themselves after all CP nodes restart
+- [x] With outdated seeds, Proreus still connects after a restart, using the saved list
+- [x] After kubelet's certificate is rotated, the watch goes on or recovers by itself
 - [ ] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
 - [ ] `uninstall` stops without changing the node when the address to restore cannot be reached
 - [ ] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
 - [ ] When `kubelet.conf` was changed back, Proreus logs a warning at startup
-- [ ] Proreus works when deployed with only files and a service, without `install`
+- [x] Proreus works when deployed with only files and a service, without `install`
 - [ ] All of the above passes on Debian and on Flatcar
 - [ ] Latency, CPU and memory are no worse than those of local-apiserver-lb (Go), with lower CPU and memory use as the main goal. Direct connections are measured as well, as the baseline.
 
@@ -266,7 +270,30 @@ Measured with `just bench`: a 5-CPU arm64 VM with simulated API servers, average
 
 Watching the EndpointSlice with `kube-rs` costs about 2.8 MB of memory, mostly program code. Bulk transfer is slower because Proreus only uses one CPU core, but it needs less CPU for the same data. For the comparison with Pingora, see [ADR-0003](./adr/0003-tokio-over-pingora.md).
 
-## Lab results (2026-12-21)
+## Lab results for Proreus (2026-12-21)
+
+Same environment as below. Proreus ran on all 6 nodes as a systemd service, deployed by hand, and took over kubelet everywhere plus controller-manager and scheduler on the CP nodes. "Lease gap" is the longest time between two renewals of a node's Lease; about 11 seconds is normal.
+
+| Test | Result |
+|---|---|
+| `deploy/rbac.yaml` missing, then applied | Forwarding goes on; the watch starts within 9 seconds of applying it |
+| API server stopped on the CP node that leads controller-manager | It keeps the leadership, no Lease gap. Existing connections stay on other CP nodes after recovery, new ones return to the local backend |
+| Network of a CP node cut | With the fix below, dead connections are cut after 15 to 21 seconds, workers stay `Ready` |
+| etcd of one CP node paused for 28 seconds | All nodes stay `Ready`, Lease gap up to 30 seconds, see below |
+| CP node removed with `kubeadm reset`, then joined again with the same IP | The list follows on every node |
+| All CP nodes restarted at once | Workers recover without restarting kubelet |
+| Restart with outdated seeds | Connects through the saved list |
+| kubelet certificate rotated | Loaded within 10 seconds; the watch reconnects after the old certificate expired |
+| `kubeadm upgrade node` (same version) and `kubeadm certs renew` | The takeover stays in place |
+
+Findings:
+
+- **Bug, fixed**: when the EndpointSlice dropped a dead CP node before 3 checks had failed, Proreus stopped checking it, and its connections hung for the full 30 seconds. One worker had a Lease gap of 50 seconds. In a repeat with the fix, no gap exceeded 11 seconds. No connection happened to go through the same sequence that time, so the proof is the regression test in `tests/api.rs`.
+- **A brief `/readyz` failure can still cut connections**: while etcd hangs, `/readyz` sometimes needs slightly more than 2 seconds, the timeout of the API server's own etcd check. Proreus's timeout is also 2 seconds, so the same failure counts as "not ready" or as "no response" by chance. Being cut was better for the clients here: the worker that kept its connection had the longest Lease gap.
+- **Log flood, fixed**: with all API servers down, each worker logged about 2,000 failed connections in 2 minutes. These are now logged at the `debug` level.
+- `kubeadm upgrade node` installs kube-proxy again in a cluster that runs without it, unless told otherwise. This is not related to Proreus.
+
+## Lab results for the architecture (2026-12-21)
 
 Environment: 3 CP nodes and 3 workers created with tk8s, Kubernetes 1.37.4, Cilium 1.20.6 (replacing kube-proxy). These tests validated the architecture with local-apiserver-lb (commit `5aea32c`). **They are not tests of Proreus itself.** It was only installed on worker nodes, on `127.0.0.1:6443`, and some tests took over through `/etc/hosts`.
 
@@ -290,10 +317,8 @@ Effects on the implementation:
 
 Not tested yet:
 
-- An actual rotation of kubelet's certificate
-- Upgrades between versions, and adding or removing CP nodes with different IPs
+- Upgrades between versions, and adding CP nodes with new IPs
 - Configuring kube-proxy (the lab has none)
 - Whether Cilium really needs additional `certSANs` with `k8sServiceHost=127.0.0.1`
 - Joining with a discovery file
-- Installing on CP nodes, and preferring the local backend
 - Rebooting real VMs, and Flatcar
