@@ -1,0 +1,29 @@
+# All values except `seeds` show the defaults.
+
+listen = "127.0.0.1:6543"
+
+# IPs or host names of the API servers. The port defaults to 6443.
+seeds = ["10.0.0.11", "10.0.0.12", "10.0.0.13"]
+
+# Verifies the API servers during health checks. Until this file exists
+# (before `kubeadm join`), health checks skip certificate verification.
+ca_file = "/etc/kubernetes/pki/ca.crt"
+
+# trace, debug, info, warn or error
+log_level = "info"
+
+[health]
+interval_ms = 5000
+# Used while every backend is unhealthy.
+all_unhealthy_interval_ms = 1000
+timeout_ms = 2000
+failure_threshold = 3
+success_threshold = 2
+
+[connection]
+dial_timeout_ms = 2000
+# Closes a connection when sent data stays unacknowledged for this long (Linux only).
+tcp_user_timeout_ms = 30000
+# How long connections survive on a backend that answers but is not ready,
+# or that was removed from the backend list.
+grace_ms = 30000

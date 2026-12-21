@@ -1,0 +1,87 @@
+//! Forwards TCP connections to a backend without terminating TLS.
+
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+
+use socket2::SockRef;
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream},
+    time::{sleep, timeout},
+};
+use tracing::{debug, warn};
+
+use crate::{
+    config::Connection,
+    copy::copy_both,
+    pool::{Lease, Pool},
+};
+
+pub async fn serve(listener: TcpListener, pool: Arc<Pool>, options: Connection) {
+    let options = Arc::new(options);
+    loop {
+        match listener.accept().await {
+            Ok((client, _)) => {
+                tokio::spawn(forward(client, pool.clone(), options.clone()));
+            }
+            Err(error) => {
+                // Usually out of file descriptors; give connections time to close.
+                warn!("cannot accept a connection: {error}");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn forward(mut client: TcpStream, pool: Arc<Pool>, options: Arc<Connection>) {
+    let Some((mut backend, mut lease)) = connect(&pool, &options).await else {
+        warn!("closing a connection: no backend is reachable");
+        return;
+    };
+    let _ = client.set_nodelay(true);
+    tokio::select! {
+        result = copy_both(&mut client, &mut backend) => {
+            if let Err(error) = result {
+                debug!(backend = %lease.addr(), "connection ended: {error}");
+            }
+        }
+        () = lease.cut() => {}
+    }
+}
+
+/// Tries each backend once, best first.
+async fn connect(pool: &Pool, options: &Connection) -> Option<(TcpStream, Lease)> {
+    let mut tried = Vec::new();
+    while let Some(lease) = pool.pick(&tried) {
+        match dial(lease.addr(), options).await {
+            Ok(stream) => return Some((stream, lease)),
+            Err(error) => {
+                warn!(backend = %lease.addr(), "cannot connect: {error}");
+                tried.push(lease.addr());
+            }
+        }
+    }
+    None
+}
+
+async fn dial(addr: SocketAddr, options: &Connection) -> io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_nodelay(true)?;
+    set_user_timeout(&socket, options.tcp_user_timeout())?;
+    timeout(options.dial_timeout(), socket.connect(addr))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+#[cfg(target_os = "linux")]
+fn set_user_timeout(socket: &TcpSocket, value: Duration) -> io::Result<()> {
+    SockRef::from(socket).set_tcp_user_timeout(Some(value))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_user_timeout(socket: &TcpSocket, _: Duration) -> io::Result<()> {
+    let _ = SockRef::from(socket);
+    Ok(())
+}
