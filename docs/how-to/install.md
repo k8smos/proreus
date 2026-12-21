@@ -1,0 +1,80 @@
+# Install, update and uninstall proreus
+
+Run all commands as root.
+
+## Before you start
+
+- The cluster was created with kubeadm, and the nodes use systemd. Proreus was tested on Debian and Flatcar.
+- The node has already joined the cluster. It does not need to be `Ready`, so on a new cluster you can install proreus before the CNI plugin.
+- Port 6543 on `127.0.0.1` is free.
+
+## Download
+
+On every node:
+
+```bash
+VERSION=v0.1.0-rc.1
+NAME=proreus-$VERSION-$(uname -m)-unknown-linux-musl
+URL=https://github.com/k8smos/proreus/releases/download/$VERSION
+curl -fsSLO "$URL/$NAME.tar.gz"
+curl -fsSL "$URL/SHA256SUMS" | sha256sum --check --ignore-missing
+tar -xzf "$NAME.tar.gz"
+install -m 755 "$NAME/proreus" /usr/local/bin/proreus
+```
+
+On systems with a read-only `/usr`, such as Flatcar, use `/opt/bin/proreus` instead. The service runs the binary from where it was when you installed it, so do not move it afterwards.
+
+## Install
+
+Start with a control plane node, because only there can proreus give all nodes the permission to read the list of API servers. Then continue node by node:
+
+```bash
+proreus install
+```
+
+This restarts kubelet, and on control plane nodes also the scheduler and controller-manager. Running Pods are not affected. If a step fails, everything on this node is restored.
+
+If kubelet reaches the API servers through an address that will go away, name the API servers yourself:
+
+```bash
+proreus install --seed 10.0.0.11 --seed 10.0.0.12 --seed 10.0.0.13
+```
+
+## Check the result
+
+```bash
+systemctl status proreus
+grep server: /etc/kubernetes/kubelet.conf
+```
+
+The address is now `https://127.0.0.1:6543`. The log should contain `received the API server list`. If it says that access is forbidden instead, install proreus on a control plane node, or apply [deploy/rbac.yaml](../../deploy/rbac.yaml).
+
+The log of the first installation also contains warnings that components bypass proreus. They are from before the takeover.
+
+Once all nodes have proreus, [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) as well.
+
+## Update proreus
+
+Download the new version as above, then restart the service, node by node:
+
+```bash
+systemctl restart proreus
+```
+
+This interrupts the connections of the node's components for a moment. They reconnect by themselves.
+
+## Uninstall
+
+If kube-proxy or Cilium use proreus, switch them back first. Then, on every node:
+
+```bash
+proreus uninstall
+```
+
+The components get their original addresses back. The configuration file, the binary and the permissions stay. To remove them too:
+
+```bash
+rm -r /etc/proreus /usr/local/bin/proreus
+# Once, on a control plane node
+kubectl --kubeconfig /etc/kubernetes/admin.conf --namespace default delete role,rolebinding proreus
+```
