@@ -1,5 +1,6 @@
 //! Reads and changes where a kubeconfig points, without touching anything else.
 
+use std::net::SocketAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -30,6 +31,12 @@ impl Endpoint {
         } else {
             format!("{rest}:443")
         })
+    }
+
+    /// Whether this is proreus's own address, with or without a `tls-server-name`.
+    pub fn uses(&self, listen: SocketAddr) -> bool {
+        self.host_and_port()
+            .is_ok_and(|address| address == listen.to_string())
     }
 
     pub fn to_toml(&self) -> String {

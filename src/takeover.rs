@@ -23,11 +23,7 @@ pub fn check(listen: SocketAddr) {
 
 fn points_at(kubeconfig: &Path, listen: SocketAddr) -> Result<()> {
     let endpoint = kubeconfig::read(kubeconfig)?;
-    ensure!(
-        endpoint.host_and_port()? == listen.to_string(),
-        "it uses {}",
-        endpoint.server
-    );
+    ensure!(endpoint.uses(listen), "it uses {}", endpoint.server);
     Ok(())
 }
 

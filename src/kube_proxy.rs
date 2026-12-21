@@ -45,14 +45,15 @@ pub async fn enable() -> Result<()> {
     check_nodes(&nodes.list(&ListParams::default()).await?.items, listen)?;
 
     let original = read(&map)?;
-    if original != local {
+    let switched = !original.uses(listen);
+    if switched {
         let annotations = map.metadata.annotations.get_or_insert_default();
         annotations.insert(ORIGINAL.into(), original.to_toml());
         write(&maps, &mut map, &local).await?;
     }
     restart(&client, &local).await?;
     if let Err(error) = wait_for_this_node(listen, true).await {
-        ensure!(original != local, error);
+        ensure!(switched, error);
         eprintln!("Failed: {error:#}");
         eprintln!("Restoring kube-proxy to {} ...", original.server);
         let mut map = get_map(&maps).await?;
@@ -77,13 +78,13 @@ pub async fn disable() -> Result<()> {
     let mut map = get_map(&maps).await?;
 
     let mut original = read(&map)?;
-    if original == local {
+    if original.uses(listen) {
         let annotations = map.metadata.annotations.get_or_insert_default();
         original = match annotations.remove(ORIGINAL) {
             Some(text) => toml::from_str(&text)?,
             None => cluster::cluster_endpoint(&local).await?,
         };
-        ensure!(original != local, "the original address is unknown");
+        ensure!(!original.uses(listen), "the original address is unknown");
         cluster::user_name(Path::new(cluster::ADMIN_KUBECONFIG), &original)
             .await
             .with_context(|| {

@@ -142,7 +142,7 @@ Every further node: `kubeadm join`, then `proreus install`.
 
 There is no command that does all of this, because the options of `kubeadm init` and the CNI plugin are the user's choice.
 
-### Optional: workers join with a discovery file (to be tested in the lab)
+### Optional: workers join with a discovery file
 
 The node uses the local endpoint from the very start. This requires API server certificates that contain `127.0.0.1`, because kubeadm does not keep the `tls-server-name` of the file.
 
@@ -250,7 +250,7 @@ kubeadm has no setting for this address. It always writes `controlPlaneEndpoint`
 
 ### Cilium
 
-Set `k8sServiceHost=127.0.0.1` and `k8sServicePort=6543`. There is no command for this, because Cilium is usually installed with Helm, which would overwrite the change. The certificates probably need to contain `127.0.0.1` (to be tested). In an existing cluster, update `certSANs` in `kubeadm-config` and then issue the API server certificates again, one node at a time.
+Set `k8sServiceHost=127.0.0.1` and `k8sServicePort=6543`. There is no command for this, because Cilium is usually installed with Helm, which would overwrite the change. The API server certificates must contain `127.0.0.1`: otherwise the agents cannot connect, and nodes stay `NotReady`. In an existing cluster, update `certSANs` in `kubeadm-config` and then issue the API server certificates again, one node at a time.
 
 ## Observability
 
@@ -286,7 +286,7 @@ Checked items passed in the lab, in a kind cluster (both with container nodes ru
 - [x] Workers recover by themselves after all CP nodes restart
 - [x] With outdated seeds, Proreus still connects after a restart, using the saved list
 - [x] After kubelet's certificate is rotated, the watch goes on or recovers by itself
-- [ ] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
+- [x] After `uninstall`, kubelet uses its original address again and the node stays `Ready`, including nodes that joined with a discovery file and have no backup
 - [x] `uninstall` stops without changing the node when the address to restore cannot be reached
 - [x] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
 - [x] When `kubelet.conf` was changed back, Proreus logs a warning at startup
@@ -387,6 +387,10 @@ Proreus at commit `6477165` on 3 CP nodes and 1 worker: Debian 13, containerd 2.
 | `enable` before all nodes have Proreus, `uninstall` while kube-proxy or Cilium use it | Refused, nothing is changed |
 | `enable` interrupted, repeated after `kubeadm init phase addon kube-proxy`, or failing | Completed, applied again, or restored |
 | `disable` | The ConfigMap has its original content |
+| `enable kube-proxy` with 2 CP nodes and 1 worker | kube-proxy connects through Proreus on all nodes |
+| Cilium, certificates without `127.0.0.1` | The agents cannot connect. About 30 seconds after the certificate was reissued with `127.0.0.1`, all nodes are `Ready` |
+| A worker joins with a discovery file, then `uninstall`, with and without `install` before | kubelet uses the address from `cluster-info` again |
+| One API server cannot reach etcd for 10, 15 and 19 seconds | Connections survived 10 and 15 seconds. They were cut in all three runs of 19 seconds: `/readyz` sometimes took 4 seconds, longer than the timeout, which counts as "no response" |
 
 ## Lab results for the architecture (2026-12-21)
 
@@ -413,6 +417,4 @@ Effects on the implementation:
 Not tested yet:
 
 - Adding CP nodes with new IPs
-- Whether Cilium really needs additional `certSANs` with `k8sServiceHost=127.0.0.1`
-- Joining with a discovery file
 - Flatcar

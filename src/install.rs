@@ -112,7 +112,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     for component in components {
         let path = component.kubeconfig();
         let original = kubeconfig::read(&path)?;
-        if original == local {
+        if original.uses(config.listen) {
             // An interrupted run may have changed the file without a restart.
             if !component.is_connected(config.listen)? {
                 component.restart(&[config.listen]).await?;
@@ -135,7 +135,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     }
     if kube_proxy::endpoint(&kubelet, &local)
         .await?
-        .is_some_and(|endpoint| endpoint != local)
+        .is_some_and(|endpoint| !endpoint.uses(config.listen))
     {
         println!("kube-proxy still bypasses proreus. Once all nodes have proreus, run");
         println!("`proreus enable kube-proxy` on a CP node.");
@@ -195,7 +195,9 @@ pub async fn uninstall() -> Result<()> {
         let endpoint = kubeconfig::read(&kubelet)?;
         was_ready = is_ready(&get_node(&kubelet, &endpoint).await?);
         ensure!(
-            kube_proxy::endpoint(&kubelet, &endpoint).await?.as_ref() != Some(&local),
+            !kube_proxy::endpoint(&kubelet, &endpoint)
+                .await?
+                .is_some_and(|endpoint| endpoint.uses(config.listen)),
             "kube-proxy uses proreus: run `proreus disable kube-proxy` on a CP node first"
         );
     }
@@ -210,7 +212,7 @@ pub async fn uninstall() -> Result<()> {
     for component in Component::on_this_node() {
         let path = component.kubeconfig();
         let current = kubeconfig::read(&path)?;
-        let original = if current == local {
+        let original = if current.uses(config.listen) {
             original(component, &local).await?
         } else if component.is_connected(config.listen)? {
             // An interrupted run may have changed the file without a restart.
@@ -219,7 +221,7 @@ pub async fn uninstall() -> Result<()> {
             continue;
         };
         ensure!(
-            original != local,
+            !original.uses(config.listen),
             "the original address of {} is unknown",
             component.process()
         );
@@ -308,7 +310,7 @@ fn new_config(seeds: &[String], kubelet: &Endpoint) -> Result<String> {
     let text = format!("seeds = {seeds:?}\n");
     let config = Config::parse(&text)?;
     ensure!(
-        *kubelet != cluster::local_endpoint(config.listen) || seeds != [config.listen.to_string()],
+        !kubelet.uses(config.listen) || seeds != [config.listen.to_string()],
         "kubelet already uses the local endpoint: name the API servers with --seed"
     );
     Ok(text)
@@ -495,9 +497,13 @@ mod tests {
 
     #[test]
     fn needs_seeds_when_kubelet_already_uses_proreus() {
-        let kubelet = cluster::local_endpoint(([127, 0, 0, 1], 6543).into());
-        assert!(new_config(&[], &kubelet).is_err());
-        assert!(new_config(&["10.0.0.1".into()], &kubelet).is_ok());
+        // A node that joined with a discovery file has no `tls-server-name`.
+        let joined_through_proreus = endpoint("https://127.0.0.1:6543");
+        let taken_over = cluster::local_endpoint(([127, 0, 0, 1], 6543).into());
+        for kubelet in [joined_through_proreus, taken_over] {
+            assert!(new_config(&[], &kubelet).is_err());
+            assert!(new_config(&["10.0.0.1".into()], &kubelet).is_ok());
+        }
     }
 
     #[test]
