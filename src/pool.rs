@@ -174,6 +174,12 @@ impl Pool {
         listed.map(|b| b.addr).collect()
     }
 
+    /// The backends that need health checks: the current list, plus removed ones
+    /// that may still have connections to cut.
+    pub fn addrs_to_check(&self) -> Vec<SocketAddr> {
+        self.lock().iter().map(|b| b.addr).collect()
+    }
+
     pub fn any_healthy(&self) -> bool {
         any_healthy(&self.lock())
     }

@@ -68,7 +68,7 @@ async fn check_all(pool: &Pool, options: &Health, tls: &TlsConnector) {
 
     let limit = Duration::from_millis(options.timeout_ms);
     let mut checks = JoinSet::new();
-    for addr in pool.addrs() {
+    for addr in pool.addrs_to_check() {
         let tls = tls.clone();
         checks.spawn(async move { (addr, check(addr, &tls, limit).await) });
     }

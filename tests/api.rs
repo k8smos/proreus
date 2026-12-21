@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use proreus::credentials::Loader;
 use proreus::pool::{Failure, Policy, Pool};
-use proreus::{discovery, health};
+use proreus::{config, discovery, health};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -184,6 +184,33 @@ async fn health_check_reports_no_response() {
             Err(Failure::NoResponse)
         );
     }
+}
+
+/// The backend list may drop a dead API server before enough checks have failed.
+#[tokio::test]
+async fn checks_continue_after_a_backend_is_removed() {
+    let cluster = Cluster::new();
+    let alive = readyz_server(&cluster, "200 OK").await;
+    let (_never_accepts, dead) = listen().await;
+    let pool = Arc::new(Pool::new(Policy {
+        failure_threshold: 3,
+        success_threshold: 1,
+        grace: Duration::from_secs(30),
+    }));
+    pool.update(&[dead], Instant::now());
+    let mut lease = pool.pick(&[]).unwrap();
+    pool.update(&[alive], Instant::now());
+
+    let (_loader, credentials) = Loader::new(cluster.path("missing"));
+    let options = config::Health {
+        interval_ms: 10,
+        timeout_ms: 50,
+        ..config::Health::default()
+    };
+    tokio::spawn(health::run(pool, options, credentials));
+    time::timeout(Duration::from_secs(5), lease.cut())
+        .await
+        .expect("the connection should be cut long before the grace period ends");
 }
 
 #[tokio::test]
