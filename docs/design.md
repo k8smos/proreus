@@ -271,7 +271,7 @@ Measured with `just bench`: a 5-CPU arm64 VM with simulated API servers, average
 | New connections per second | 23,800 | 17,800 |
 | Bulk transfer of 16 GiB | 6.7 GB/s, 2.0 s of CPU | 9.1 GB/s, 3.2 s of CPU |
 
-Watching the EndpointSlice with `kube-rs` costs about 2.8 MB of memory, mostly program code. Bulk transfer is slower because Proreus only uses one CPU core, but it needs less CPU for the same data. For the comparison with Pingora, see [ADR-0003](./adr/0003-tokio-over-pingora.md).
+Watching the EndpointSlice with `kube-rs` costs about 2.8 MB of memory, mostly program code. Bulk transfer is slower because Proreus only uses one CPU core, but it needs less CPU for the same data. It was measured before the change in [Threads](#threads), which costs about 15% of the bulk speed. For the comparison with Pingora, see [ADR-0003](./adr/0003-tokio-over-pingora.md).
 
 ### HAProxy
 
@@ -284,12 +284,24 @@ HAProxy 3.4.10 from Alpine in TCP mode, with least-connections balancing and the
 | Memory with 1,000 idle connections | 8.7 MB | 29.0 MB | 26.9 MB |
 | Median latency of a 1 KiB request | 97 µs | 102 µs | 105 µs |
 | New connections per second | 21,400 | 18,800 | 20,100 |
-| Bulk transfer of 16 GiB, CPU | 6,200 MiB/s, 2.0 s | 7,800 MiB/s, 5.3 s | 2,400 MiB/s, 4.6 s |
+| Median latency of a 1 KiB request during 2 downloads | 0.21 ms | 0.13 ms | 0.11 ms |
+| Bulk transfer of 16 GiB, CPU | 5,700 MiB/s, 2.1 s | 7,700 MiB/s, 5.3 s | 2,300 MiB/s, 4.7 s |
 | The same with `option splice-auto` | – | 15,000 MiB/s, 1.3 s | 8,400 MiB/s, 1.1 s |
 
 With `splice`, which moves data without copying it through the process, HAProxy is clearly better at bulk transfer. Node clients rarely transfer much, so Proreus does not use it for now.
 
 HAProxy was not tuned for low memory use. It does not follow the EndpointSlice either: its server list has to be changed whenever a CP node is added or removed.
+
+### Threads
+
+Proreus runs on one thread, which the system may move between CPUs. More threads were compared because a download delayed all other connections:
+
+| | 1 thread | 2 threads | 4 threads | 1 thread, with pauses |
+|---|---|---|---|---|
+| Median latency of a 1 KiB request during 2 downloads | 6 to 11 ms | 4.3 ms | 0.5 ms | 0.21 ms |
+| Bulk transfer | 6,600 MiB/s | 11,700 MiB/s | 11,600 MiB/s | 5,700 MiB/s |
+
+The cause was not the number of threads: one connection copied many 256 KiB buffers before others got their turn. It now pauses after each one, which is better than 4 threads. Idle CPU use, latency without downloads and new connections per second are the same with any number of threads. So Proreus stays at one thread, and there is no setting for it.
 
 ## Lab results for Proreus (2026-12-21)
 

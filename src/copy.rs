@@ -2,6 +2,10 @@
 //!
 //! All connections of a thread share one large buffer. It is only borrowed
 //! within a single poll, so an idle connection holds no buffer at all.
+//!
+//! A connection pauses after each buffer's worth of data. Tokio's own limit
+//! counts reads and writes, not bytes, so with a buffer this large one download
+//! would delay all other connections by several milliseconds.
 
 use std::cell::RefCell;
 use std::pin::Pin;
@@ -10,7 +14,7 @@ use std::{future, io};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::try_join;
+use tokio::{task, try_join};
 
 const BUFFER_SIZE: usize = 256 * 1024;
 
@@ -31,15 +35,22 @@ async fn copy(
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let mut unsent = Unsent::default();
-    future::poll_fn(|cx| {
-        loop {
+    let mut since_pause = 0;
+    loop {
+        let read = future::poll_fn(|cx| {
             ready!(unsent.poll_flush(cx, &mut writer))?;
-            if ready!(poll_transfer(cx, &mut reader, &mut writer, &mut unsent))? == 0 {
-                return Pin::new(&mut writer).poll_shutdown(cx);
-            }
+            poll_transfer(cx, &mut reader, &mut writer, &mut unsent)
+        })
+        .await?;
+        if read == 0 {
+            return future::poll_fn(|cx| Pin::new(&mut writer).poll_shutdown(cx)).await;
         }
-    })
-    .await
+        since_pause += read;
+        if since_pause >= BUFFER_SIZE {
+            since_pause = 0;
+            task::yield_now().await;
+        }
+    }
 }
 
 /// Reads once and writes as much as possible. Returns the number of bytes read.
@@ -104,6 +115,16 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap());
         let (client, accepted) = tokio::join!(client, listener.accept());
         (client.unwrap(), accepted.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn lets_other_connections_run() {
+        let reader = tokio::io::repeat(7).take(64 << 20);
+        tokio::select! {
+            biased;
+            _ = copy(reader, tokio::io::sink()) => panic!("the copy never paused"),
+            () = task::yield_now() => {}
+        }
     }
 
     #[tokio::test]
