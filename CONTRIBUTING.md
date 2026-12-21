@@ -19,6 +19,12 @@ They enforce, among others:
 - No `unwrap()` outside tests. Use `expect()` only for what cannot fail, with the reason as its message.
 - No dependencies with known vulnerabilities or licenses that are not listed in `deny.toml`.
 
+For a change to installing, removing or switching components, also run the test on a real cluster. It needs [kind](https://kind.sigs.k8s.io/), and takes a few minutes. [tests/kind.rs](tests/kind.rs) explains how to use Podman, or a system other than Linux:
+
+```bash
+cargo test --test kind -- --ignored
+```
+
 ## Style
 
 Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html), except for rules marked for a single codebase, such as Chrome or Fuchsia. Where this file is stricter, it wins.
