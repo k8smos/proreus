@@ -291,8 +291,8 @@ Checked items passed in the lab, in a kind cluster (both with container nodes ru
 - [x] After a reboot, kubelet still goes through Proreus (on a real VM, not only on container nodes)
 - [x] When `kubelet.conf` was changed back, Proreus logs a warning at startup
 - [x] Proreus works when deployed with only files and a service, without `install`
-- [ ] All of the above passes on Debian and on Flatcar
-- [ ] Latency, CPU and memory are no worse than those of local-apiserver-lb (Go), with lower CPU and memory use as the main goal. Direct connections are measured as well, as the baseline.
+- [x] All of the above passes on Debian and on Flatcar. Joining with a discovery file and brief `/readyz` failures were only tested in kind, because they hardly depend on the operating system
+- [x] Latency, CPU and memory are no worse than those of local-apiserver-lb (Go), with lower CPU and memory use as the main goal. Direct connections are measured as well, as the baseline.
 
 ## Performance (2026-12-21)
 
@@ -377,6 +377,21 @@ Proreus at commit `6477165` on 3 CP nodes and 1 worker: Debian 13, containerd 2.
 | kube-proxy pointed at `127.0.0.1:6543` in its ConfigMap | It connects through Proreus on all nodes, until the next `kubeadm upgrade` |
 | `proreus uninstall` on all nodes after the upgrades | All components use their original addresses. `kubelet.conf` is unchanged; the other files have new certificates from the upgrade |
 
+### On Flatcar
+
+Proreus at commit `ce62501` on 2 CP nodes and 1 worker, as VMs: Flatcar 4757.2.5, containerd 2.3.5, flannel and kube-proxy. The binary is in `/opt/bin`, and Kubernetes comes from a system extension.
+
+| Test | Result |
+|---|---|
+| New cluster: `install`, then `enable kube-proxy` | Works, the read-only `/usr` is no problem |
+| A second CP node with a new IP joins | The other nodes add it to their list by themselves |
+| API server of the first CP node, also the cluster endpoint, stopped | All connections move to the new CP node, also after Proreus restarts |
+| Flatcar updated to 4757.2.6, with a reboot, one node at a time | All components go through Proreus again |
+| `kubeadm upgrade` from 1.37.4 to 1.38.0 | The takeover stays in place. `enable kube-proxy` is needed again |
+| `disable kube-proxy`, then `uninstall` on all nodes | All components use their original addresses |
+
+**A CP node starts etcd late when etcd has no quorum**: with 2 CP nodes, rebooting one stops etcd on both. After the reboot, kubelet started etcd 151 seconds late. The other API server is alive but hangs without etcd, and kubelet waits for its answers before it mounts the volumes of static Pods. Without Proreus it took 7 seconds when kubelet used its own API server, which refuses connections at once, and 141 seconds when it used the other one. The cluster recovers by itself. The same should happen with 3 CP nodes when one is already down and another is rebooted, but this was not tested. Proreus does not handle this case: it only happens while the cluster is down anyway, and refusing connections to an API server that is not ready would make the rules more complex.
+
 ### In kind
 
 | Test | Result |
@@ -417,5 +432,4 @@ Effects on the implementation:
 
 Not tested yet:
 
-- Adding CP nodes with new IPs
-- Flatcar
+- On Flatcar: joining with a discovery file, and brief `/readyz` failures
