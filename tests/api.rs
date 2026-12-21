@@ -208,33 +208,40 @@ async fn credentials_reload_only_when_a_file_changes() {
     assert!(credentials.borrow().is_some());
 }
 
-/// Serves the EndpointSlice with the addresses in `ips`, and counts the lists.
+/// How often the fake API server sent the EndpointSlice.
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    lists: u32,
+    events: u32,
+}
+
+/// Serves the EndpointSlice with the addresses in `ips`.
 async fn slice_server(
     cluster: &Cluster,
     ips: watch::Receiver<Vec<&'static str>>,
-) -> (SocketAddr, watch::Receiver<u32>) {
+) -> (SocketAddr, watch::Receiver<Sent>) {
     let acceptor = cluster.acceptor();
     let (listener, addr) = listen().await;
-    let (lists, lists_receiver) = watch::channel(0);
-    let lists = Arc::new(lists);
+    let (sent, sent_receiver) = watch::channel(Sent::default());
+    let sent = Arc::new(sent);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (acceptor, ips, lists) = (acceptor.clone(), ips.clone(), lists.clone());
+            let (acceptor, ips, sent) = (acceptor.clone(), ips.clone(), sent.clone());
             tokio::spawn(async move {
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let authenticated = stream.get_ref().1.peer_certificates().is_some();
                 assert!(authenticated, "the client must present its certificate");
-                serve_slice(&mut stream, ips, &lists).await;
+                serve_slice(&mut stream, ips, &sent).await;
             });
         }
     });
-    (addr, lists_receiver)
+    (addr, sent_receiver)
 }
 
 async fn serve_slice(
     stream: &mut TlsStream<TcpStream>,
     mut ips: watch::Receiver<Vec<&'static str>>,
-    lists: &watch::Sender<u32>,
+    sent: &watch::Sender<Sent>,
 ) {
     while let Some(request) = read_request(stream).await {
         assert!(
@@ -251,6 +258,7 @@ async fn serve_slice(
                 if stream.write_all(chunk.as_bytes()).await.is_err() {
                     return;
                 }
+                sent.send_modify(|sent| sent.events += 1);
             }
             return;
         }
@@ -266,7 +274,7 @@ async fn serve_slice(
             list.len()
         );
         stream.write_all((head + &list).as_bytes()).await.unwrap();
-        lists.send_modify(|count| *count += 1);
+        sent.send_modify(|sent| sent.lists += 1);
     }
 }
 
@@ -279,6 +287,16 @@ fn slice(ips: &[&str]) -> serde_json::Value {
         "endpoints": ips.iter().map(|ip| json!({"addresses": [ip]})).collect::<Vec<_>>(),
         "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
     })
+}
+
+async fn wait_until_sent(sent: &mut watch::Receiver<Sent>, condition: impl Fn(&Sent) -> bool) {
+    time::timeout(
+        Duration::from_secs(5),
+        sent.wait_for(|sent| condition(sent)),
+    )
+    .await
+    .expect("the API server should have been asked by now")
+    .unwrap();
 }
 
 async fn wait_for_backends(pool: &Pool, expected: &[&str]) {
@@ -303,7 +321,7 @@ async fn wait_for_backends(pool: &Pool, expected: &[&str]) {
 async fn follows_the_api_server_list() {
     let cluster = Cluster::new();
     let (ips, ips_receiver) = watch::channel(vec!["10.0.0.1", "10.0.0.2"]);
-    let (server, mut lists) = slice_server(&cluster, ips_receiver).await;
+    let (server, mut sent) = slice_server(&cluster, ips_receiver).await;
     let saved_list = cluster.path("state/backends");
     std::fs::create_dir(cluster.path("state")).unwrap();
     std::fs::write(&saved_list, "10.0.0.8:6443\n").unwrap();
@@ -333,15 +351,23 @@ async fn follows_the_api_server_list() {
     let saved = std::fs::read_to_string(&saved_list).unwrap();
     assert_eq!(saved, "10.0.0.2:6443\n10.0.0.3:6443\n");
 
+    let events = sent.borrow_and_update().events;
     ips.send_replace(vec![]);
+    wait_until_sent(&mut sent, |sent| sent.events > events).await;
+    let time_to_apply_the_event = Duration::from_millis(100);
+    time::sleep(time_to_apply_the_event).await;
+    wait_for_backends(&pool, &["10.0.0.2", "10.0.0.3"]).await;
+    assert_eq!(std::fs::read_to_string(&saved_list).unwrap(), saved);
+
     ips.send_replace(vec!["10.0.0.2"]);
     wait_for_backends(&pool, &["10.0.0.2"]).await;
 
-    assert_eq!(*lists.borrow_and_update(), 1);
+    assert_eq!(
+        sent.borrow().lists,
+        1,
+        "the first watch should still be open"
+    );
     cluster.renew_client_certificate();
     loader.reload().await;
-    time::timeout(Duration::from_secs(5), lists.changed())
-        .await
-        .expect("the watch should start over")
-        .unwrap();
+    wait_until_sent(&mut sent, |sent| sent.lists == 2).await;
 }
