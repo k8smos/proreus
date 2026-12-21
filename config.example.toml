@@ -18,6 +18,9 @@ saved_list = "/var/lib/proreus/backends"
 # trace, debug, info, warn or error
 log_level = "info"
 
+# text or json
+log_format = "text"
+
 [health]
 interval_ms = 5000
 # Used while every backend is unhealthy.

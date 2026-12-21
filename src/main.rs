@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Policy, Pool};
-use proreus::{discovery, health, proxy};
+use proreus::{discovery, health, logging, proxy};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -20,10 +20,7 @@ fn main() -> Result<()> {
     }
     let config = Config::load(&path)?;
     let level: Level = config.log_level.parse().context("invalid `log_level`")?;
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_ansi(false)
-        .init();
+    logging::init(level, config.log_format);
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

@@ -3,6 +3,7 @@ mod copy;
 pub mod credentials;
 pub mod discovery;
 pub mod health;
+pub mod logging;
 pub mod pool;
 pub mod proxy;
 mod saved_list;
