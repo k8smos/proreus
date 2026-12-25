@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use tracing::{info, warn};
 
-use crate::pool::{Pool, Status};
+use crate::forwarding::backends::{Backends, Status};
 
 const RETRY: Duration = Duration::from_secs(10);
 const REQUEST_LIMIT: Duration = Duration::from_secs(2);
@@ -20,12 +20,12 @@ const MAX_REQUEST: usize = 8 * 1024;
 ///
 /// Keeps trying when the address is not usable, because a node's own IP may
 /// only appear after proreus has started, and forwarding must not wait for it.
-pub async fn run(listen: SocketAddr, pool: Arc<Pool>) {
+pub async fn run(listen: SocketAddr, backends: Arc<Backends>) {
     loop {
         match TcpListener::bind(listen).await {
             Ok(listener) => {
                 info!(%listen, "serving metrics");
-                serve(listener, &pool).await;
+                serve(listener, &backends).await;
             }
             Err(error) => warn!(%listen, "cannot serve metrics yet: {error}"),
         }
@@ -35,11 +35,11 @@ pub async fn run(listen: SocketAddr, pool: Arc<Pool>) {
 
 /// Answers one request at a time, so that other machines cannot use up the
 /// file descriptors that forwarding needs. Returns when accepting fails.
-async fn serve(listener: TcpListener, pool: &Pool) {
+async fn serve(listener: TcpListener, backends: &Backends) {
     loop {
         match listener.accept().await {
             Ok((client, _)) => {
-                let _ = time::timeout(REQUEST_LIMIT, answer(client, pool)).await;
+                let _ = time::timeout(REQUEST_LIMIT, answer(client, backends)).await;
             }
             Err(error) => {
                 warn!("cannot accept a connection for metrics: {error}");
@@ -49,13 +49,13 @@ async fn serve(listener: TcpListener, pool: &Pool) {
     }
 }
 
-async fn answer(mut client: TcpStream, pool: &Pool) -> io::Result<()> {
+async fn answer(mut client: TcpStream, backends: &Backends) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let request = read_request(&mut client).await?;
     let mut words = request.split(' ');
     let (status, body) = match (words.next(), words.next()) {
-        (Some("GET"), Some("/metrics")) => ("200 OK", render(pool)),
+        (Some("GET"), Some("/metrics")) => ("200 OK", render(backends)),
         (Some("GET"), _) => ("404 Not Found", "See /metrics.\n".into()),
         _ => ("405 Method Not Allowed", "Only GET is supported.\n".into()),
     };
@@ -80,8 +80,8 @@ async fn read_request(client: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&request).into_owned())
 }
 
-fn render(pool: &Pool) -> String {
-    let backends = pool.status();
+fn render(backends: &Backends) -> String {
+    let status = backends.status();
     let mut text = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, samples: &[(String, u64)]| {
         let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
@@ -91,7 +91,7 @@ fn render(pool: &Pool) -> String {
     };
     let per_backend = |value: fn(&Status) -> u64| -> Vec<(String, u64)> {
         let label = |addr| format!("{{backend=\"{addr}\"}}");
-        backends.iter().map(|b| (label(b.addr), value(b))).collect()
+        status.iter().map(|b| (label(b.addr), value(b))).collect()
     };
     metric(
         "proreus_backend_healthy",
@@ -115,13 +115,13 @@ fn render(pool: &Pool) -> String {
         "proreus_rejected_connections_total",
         "counter",
         "Connections closed because no backend was reachable.",
-        &[(String::new(), pool.rejected())],
+        &[(String::new(), backends.rejected())],
     );
     metric(
         "proreus_backend_list_received_timestamp_seconds",
         "gauge",
         "When the cluster last sent the backend list, 0 if it has not since the start.",
-        &[(String::new(), pool.list_received_at())],
+        &[(String::new(), backends.list_received_at())],
     );
     text
 }
@@ -133,29 +133,29 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::pool::{Failure, Policy};
+    use crate::forwarding::backends::{Failure, Policy};
 
-    fn pool() -> Pool {
-        let pool = Pool::new(Policy {
+    fn backends() -> Backends {
+        let backends = Backends::new(Policy {
             failure_threshold: 1,
             success_threshold: 1,
             not_ready_grace: Duration::ZERO,
             removed_grace: Duration::ZERO,
         });
         let addrs = ["10.0.0.1:6443", "[fd00::2]:6443"].map(|addr| addr.parse().unwrap());
-        pool.update(&addrs, Instant::now());
-        pool.record(addrs[1], Err(Failure::NoResponse), Instant::now());
-        pool.count_connect_failure(addrs[1]);
-        pool.count_rejected();
-        pool.set_list_received(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
-        pool
+        backends.update(&addrs, Instant::now());
+        backends.record(addrs[1], Err(Failure::NoResponse), Instant::now());
+        backends.count_connect_failure(addrs[1]);
+        backends.count_rejected();
+        backends.set_list_received(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        backends
     }
 
     #[test]
     fn renders_every_metric() {
-        let pool = pool();
-        let _lease = pool.pick(&[]).unwrap();
-        let text = render(&pool);
+        let backends = backends();
+        let _claim = backends.pick(&[]).unwrap();
+        let text = render(&backends);
         let samples: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
             samples,
@@ -176,7 +176,7 @@ mod tests {
     async fn answers_only_get_metrics() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { serve(listener, &pool()).await });
+        tokio::spawn(async move { serve(listener, &backends()).await });
         for (request, status) in [
             ("GET /metrics HTTP/1.1", "HTTP/1.1 200 OK"),
             ("GET / HTTP/1.1", "HTTP/1.1 404 Not Found"),

@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use proreus::config::Config;
-use proreus::{install, kube_proxy, logging, proxy, takeover};
+use proreus::config::{CONFIG, Config};
+use proreus::takeover::kube_proxy;
+use proreus::{forwarding, logging, takeover};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -39,11 +40,11 @@ fn main() -> Result<()> {
         .build()?;
 
     match args.as_slice() {
-        ["install", options @ ..] => runtime.block_on(install::install(&parse_seeds(options)?)),
-        ["uninstall"] => runtime.block_on(install::uninstall()),
+        ["install", options @ ..] => runtime.block_on(takeover::install(&parse_seeds(options)?)),
+        ["uninstall"] => runtime.block_on(takeover::uninstall()),
         ["enable", "kube-proxy"] => runtime.block_on(kube_proxy::enable()),
         ["disable", "kube-proxy"] => runtime.block_on(kube_proxy::disable()),
-        [] => runtime.block_on(run(install::CONFIG)),
+        [] => runtime.block_on(run(CONFIG)),
         [path] if !path.starts_with('-') => runtime.block_on(run(path)),
         _ => bail!("{USAGE}"),
     }
@@ -76,7 +77,7 @@ async fn run(path: &str) -> Result<()> {
     let mut terminate = unix::signal(SignalKind::terminate())?;
     let mut interrupt = unix::signal(SignalKind::interrupt())?;
     tokio::select! {
-        result = proxy::run(listener, config) => result?,
+        result = forwarding::run(listener, config) => result?,
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

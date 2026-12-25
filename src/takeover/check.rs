@@ -6,24 +6,24 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use tracing::warn;
 
-use crate::component::Component;
-use crate::kubeconfig;
+use crate::takeover::kubeconfig;
+use crate::takeover::node_client::NodeClient;
 
 /// Logs a warning for each kubeconfig that does not point at `listen`.
 ///
 /// Skips files that do not exist, as on a node that has not joined yet.
 pub fn check(listen: SocketAddr) {
-    for component in Component::on_this_node() {
-        let path = component.kubeconfig();
+    for node_client in NodeClient::on_this_node() {
+        let path = node_client.kubeconfig();
         if let Err(error) = points_at(&path, listen) {
-            warn!(kubeconfig = %path.display(), "{} bypasses proreus: {error:#}", component.process());
+            warn!(kubeconfig = %path.display(), "{} bypasses proreus: {error:#}", node_client.process());
         }
     }
 }
 
 fn points_at(kubeconfig: &Path, listen: SocketAddr) -> Result<()> {
-    let endpoint = kubeconfig::read(kubeconfig)?;
-    ensure!(endpoint.uses(listen), "it uses {}", endpoint.server);
+    let address = kubeconfig::read(kubeconfig)?;
+    ensure!(address.uses(listen), "it uses {}", address.server);
     Ok(())
 }
 

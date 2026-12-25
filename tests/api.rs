@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proreus::config::Config;
-use proreus::credentials::Loader;
-use proreus::pool::{Failure, Policy, Pool};
-use proreus::{config, discovery, health, proxy};
+use proreus::forwarding::backends::{Backends, Failure, Policy};
+use proreus::forwarding::credentials::Loader;
+use proreus::forwarding::{discovery, health};
+use proreus::{config, forwarding};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -218,15 +219,15 @@ async fn checks_continue_after_a_backend_is_removed() {
     let cluster = Cluster::new();
     let alive = readyz_server(&cluster, "200 OK").await;
     let (_never_accepts, dead) = listen().await;
-    let pool = Arc::new(Pool::new(Policy {
+    let backends = Arc::new(Backends::new(Policy {
         failure_threshold: 3,
         success_threshold: 1,
         not_ready_grace: Duration::from_secs(30),
         removed_grace: Duration::from_secs(30),
     }));
-    pool.update(&[dead], Instant::now());
-    let mut lease = pool.pick(&[]).unwrap();
-    pool.update(&[alive], Instant::now());
+    backends.update(&[dead], Instant::now());
+    let mut claim = backends.pick(&[]).unwrap();
+    backends.update(&[alive], Instant::now());
 
     let (_loader, credentials) = Loader::new(cluster.path("missing"));
     let options = config::Health {
@@ -234,8 +235,8 @@ async fn checks_continue_after_a_backend_is_removed() {
         timeout_ms: 50,
         ..config::Health::default()
     };
-    tokio::spawn(health::run(pool, options, credentials));
-    time::timeout(Duration::from_secs(5), lease.cut())
+    tokio::spawn(health::run(backends, options, credentials));
+    time::timeout(Duration::from_secs(5), claim.cut())
         .await
         .expect("the connection should be cut long before the grace period ends");
 }
@@ -360,13 +361,13 @@ async fn wait_until_sent(sent: &mut watch::Receiver<Sent>, condition: impl Fn(&S
     .unwrap();
 }
 
-async fn wait_for_backends(pool: &Pool, expected: &[&str]) {
+async fn wait_for_backends(backends: &Backends, expected: &[&str]) {
     let expected: Vec<SocketAddr> = expected
         .iter()
         .map(|ip| format!("{ip}:6443").parse().unwrap())
         .collect();
     let matches = async {
-        while pool.addrs() != expected {
+        while backends.addrs() != expected {
             time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -374,7 +375,7 @@ async fn wait_for_backends(pool: &Pool, expected: &[&str]) {
         .await
         .is_err()
     {
-        panic!("expected {expected:?}, got {:?}", pool.addrs());
+        panic!("expected {expected:?}, got {:?}", backends.addrs());
     }
 }
 
@@ -388,7 +389,7 @@ async fn follows_the_api_server_list() {
     std::fs::create_dir(cluster.path("state")).unwrap();
     std::fs::write(&saved_list, "10.0.0.8:6443\n").unwrap();
 
-    let pool = Arc::new(Pool::new(Policy {
+    let backends = Arc::new(Backends::new(Policy {
         failure_threshold: 1,
         success_threshold: 1,
         not_ready_grace: Duration::ZERO,
@@ -396,21 +397,21 @@ async fn follows_the_api_server_list() {
     }));
     let (mut loader, credentials) = Loader::new(cluster.path("kubeconfig"));
     tokio::spawn(discovery::run(
-        pool.clone(),
+        backends.clone(),
         vec!["10.0.0.9".into()],
         saved_list.clone(),
         credentials,
         server,
     ));
 
-    wait_for_backends(&pool, &["10.0.0.8", "10.0.0.9"]).await;
+    wait_for_backends(&backends, &["10.0.0.8", "10.0.0.9"]).await;
 
     loader.reload().await;
-    wait_for_backends(&pool, &["10.0.0.1", "10.0.0.2"]).await;
+    wait_for_backends(&backends, &["10.0.0.1", "10.0.0.2"]).await;
 
-    pool.sweep(Instant::now());
+    backends.sweep(Instant::now());
     list.send_replace(slice(&["10.0.0.2", "10.0.0.3"], 6443));
-    wait_for_backends(&pool, &["10.0.0.2", "10.0.0.3"]).await;
+    wait_for_backends(&backends, &["10.0.0.2", "10.0.0.3"]).await;
     let saved = std::fs::read_to_string(&saved_list).unwrap();
     assert_eq!(saved, "10.0.0.2:6443\n10.0.0.3:6443\n");
 
@@ -419,11 +420,11 @@ async fn follows_the_api_server_list() {
     wait_until_sent(&mut sent, |sent| sent.events > events).await;
     let time_to_apply_the_event = Duration::from_millis(100);
     time::sleep(time_to_apply_the_event).await;
-    wait_for_backends(&pool, &["10.0.0.2", "10.0.0.3"]).await;
+    wait_for_backends(&backends, &["10.0.0.2", "10.0.0.3"]).await;
     assert_eq!(std::fs::read_to_string(&saved_list).unwrap(), saved);
 
     list.send_replace(slice(&["10.0.0.2"], 6443));
-    wait_for_backends(&pool, &["10.0.0.2"]).await;
+    wait_for_backends(&backends, &["10.0.0.2"]).await;
 
     assert_eq!(
         sent.borrow().lists,
@@ -466,7 +467,7 @@ removed_grace_ms = {}
             saved_list.display(),
             removed_grace.as_millis(),
         );
-        tokio::spawn(proxy::run(listener, Config::parse(&config).unwrap()));
+        tokio::spawn(forwarding::run(listener, Config::parse(&config).unwrap()));
 
         let (mut loader, credentials) = Loader::new(kubeconfig);
         loader.reload().await;

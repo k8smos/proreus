@@ -49,7 +49,28 @@ Improve names and split functions before explaining code in a comment.
 
 ## Design and tests
 
-- Keep decisions apart from network and time, so that they can be tested alone, like `src/pool.rs`.
+The code has two bounded contexts, defined in the [glossary](GLOSSARY.md):
+
+| Context | Where | What it may change |
+|---|---|---|
+| Forwarding | `src/forwarding` | Its own saved list, nothing else on the node or in the cluster |
+| Takeover | `src/takeover` | The node, and the cluster where a command needs it. The check at startup only reads and reports |
+
+They share the local endpoint, the configuration file and logging, and do not use each other's code.
+
+In both, keep policy apart from mechanism:
+
+- **Policy** decides, such as which backend to use or what is left to do for a node client. It takes facts and the time as input and does no other I/O than logging, so that it can be tested alone, like `src/forwarding/backends.rs` and `src/takeover/policy.rs`. A small decision can stay next to its mechanism, as a function of its own.
+- **Mechanism** carries it out: sockets, TLS, files, systemd, processes and the Kubernetes API. It collects the facts, but does not decide.
+
+Do not add an abstraction before it has a use:
+
+- A trait needs at least two real implementations, or a test that cannot be written well without it.
+- A layer or a module needs more to do than to pass calls on.
+- systemd and Kubernetes are not mocked: that would not prove that a real node works. Test the policy alone, and the rest on a real cluster.
+
+Also:
+
 - Start a bug fix with a test that fails because of the bug.
 - Explain in the pull request why a new dependency is needed.
 
