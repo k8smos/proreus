@@ -9,10 +9,12 @@ Proreus reads `/etc/proreus/config.toml` when it starts. After a change, run `sy
 | `listen` | `"127.0.0.1:6543"` | Where node components connect. It must be a loopback address. |
 | `metrics_listen` | Not set | Where to serve [metrics](metrics.md). They are off without it. |
 | `seeds` | Required | IPs or host names of API servers, with an optional port (6443 by default). Used until the cluster provides the list. |
-| `kubeconfig` | `"/etc/kubernetes/kubelet.conf"` | The identity for health checks and for reading the list of API servers. Its `server` is ignored. |
-| `saved_list` | `"/var/lib/proreus/backends"` | Where to keep the last known list for the next start |
+| `kubeconfig` | `"/etc/kubernetes/kubelet.conf"` | The identity for health checks and for reading the list of API servers. Its `server` is ignored. The file, and the files it refers to, must belong to root or be readable by everyone. |
+| `saved_list` | `"/var/lib/proreus/backends"` | Where to keep the last known list for the next start. The service can only write below `/var/lib/proreus`. |
 | `log_level` | `"info"` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log_format` | `"text"` | `text` or `json` |
+
+The service has no capabilities, so `listen` and `metrics_listen` need a port from 1024 on.
 
 To change `listen`, uninstall proreus first and install it again afterwards. Otherwise the components keep using the old address.
 

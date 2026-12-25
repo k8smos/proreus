@@ -53,15 +53,21 @@ The log of the first installation also contains warnings that components bypass 
 
 Once all nodes have proreus, [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) as well.
 
+## Know what the service can do
+
+The service runs as root, but in a sandbox: it has no capabilities, and its file system is read-only except for `/var/lib/proreus`. This makes it hard to change the node through a compromised proxy.
+
+It does not protect secrets. A compromised proxy can still read kubelet's credentials and act as the node. On a control plane node, it can also read `/etc/kubernetes/admin.conf` and the keys of the cluster CA. The [design](../design.md#sandbox) lists what else remains possible.
+
 ## Update proreus
 
-Download the new version as above, then restart the service, node by node:
+Download the new version as above, then install it again, node by node. This also updates the service file, and keeps the configuration:
 
 ```bash
-systemctl restart proreus
+proreus install
 ```
 
-This interrupts the connections of the node's components for a moment. They reconnect by themselves.
+This interrupts the connections of the node's components for a moment. They reconnect by themselves. `install` may restart one that has not reconnected yet.
 
 ## Uninstall
 

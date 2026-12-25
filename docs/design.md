@@ -69,8 +69,30 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - Only the CA and the client certificate are used. **`server` is ignored**: after the takeover it points back at Proreus.
 - Certificate files must be loaded again when they change. `kube-rs` does not do this (according to the source code), so the client is rebuilt.
 - Both options need RBAC that allows list and watch on the `kubernetes` EndpointSlice in the `default` namespace only. kubelet does not have this permission by default. `proreus install` adds it for all nodes when it runs on a CP node, see [Installing and removing](#installing-and-removing).
-- Issuing a dedicated certificate automatically is left for later: a worker would need a certificate signing request, its approval and its own renewal. As long as Proreus runs as root, it would also protect little, because root can read kubelet's certificate anyway.
+- Issuing a dedicated certificate automatically is left for later: a worker would need a certificate signing request, its approval and its own renewal. As long as Proreus runs as root, it would also protect little, because root can read kubelet's certificate anyway, also in the [sandbox](#sandbox).
 - Until the credentials and RBAC are in place, forwarding goes on with the seeds or the saved list.
+
+## Sandbox
+
+The service runs as root, because only root can read kubelet's credentials, but systemd removes what the proxy does not need, see [ADR-0005](./adr/0005-sandboxed-root-with-kubelet-credentials.md). The commands that an administrator runs are not limited.
+
+| Option | Reason |
+|---|---|
+| `CapabilityBoundingSet=`, `NoNewPrivileges=` | No capabilities, and no way to get them back |
+| `ReadOnlyPaths=/` | Only the state directory `/var/lib/proreus` stays writable. `ProtectSystem=strict` is not enough: it leaves `/root` and `/home` writable |
+| `PrivateDevices=` | Root could otherwise write to the disks without any capability |
+| `InaccessiblePaths=` for `/dev` | `PrivateDevices=` keeps these directories of the host, such as shared memory and terminals |
+| `InaccessiblePaths=` for containers | Containers and volumes are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container would be a way out |
+| `RestrictAddressFamilies=` | A read-only file system does not prevent connecting to a Unix socket, and systemd and containerd obey root there. Netlink is needed to list the addresses of the node |
+| `SystemCallArchitectures=` | 32-bit system calls would avoid the limit on sockets |
+
+All options exist in systemd 249. An older version ignores the ones that it does not know.
+
+What remains possible:
+
+- **A compromised proxy can still read kubelet's credentials** and act as this node. It can read all other files of root as well. On a CP node, these include `admin.conf` and the keys of the cluster CA, which give full control of the cluster.
+- Other file systems that are mounted while Proreus runs are writable until its next start. This includes the containers of a runtime other than containerd, if it mounts them elsewhere, and the volumes of Pods if `/var/lib/kubelet/pods` did not exist when Proreus started.
+- It can send signals to other processes of root, and access those that have no capabilities either, such as some containers.
 
 ## Health check
 
@@ -208,7 +230,7 @@ Without seeds, `install` uses the original address in `kubelet.conf` (the cluste
 
 ### Deploying without `install`
 
-`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service. This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. It does not include the annotation for `proreus enable kube-proxy` either: `kubectl annotate node NAME proreus/listen=127.0.0.1:6543`. This covers:
+`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. It does not include the annotation for `proreus enable kube-proxy` either: `kubectl annotate node NAME proreus/listen=127.0.0.1:6543`. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
 - **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and take over after joining with `postKubeadmCommands`.

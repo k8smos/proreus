@@ -27,6 +27,10 @@ nodes: [{role: control-plane}, {role: worker}]
 const KUBELET_CONF: &str = "cat /etc/kubernetes/kubelet.conf";
 const KUBE_PROXY_CONFIG: &str = "kubectl get configmap kube-proxy --namespace kube-system \
     --output jsonpath='{.data}'";
+/// Runs a command as the service would, in its file system and without capabilities.
+/// It does not have the service's limit on sockets.
+const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property MainPID --value proreus) \
+    setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
 struct Cluster {
@@ -112,6 +116,88 @@ impl Cluster {
         }
     }
 
+    fn check_sandbox(&self, node: &str) {
+        let capabilities = self.run(
+            node,
+            "grep ^Cap /proc/$(systemctl show --property MainPID --value proreus)/status",
+        );
+        for line in capabilities.lines() {
+            assert!(line.ends_with("\t0000000000000000"), "{node}: {line}");
+        }
+        assert_eq!(capabilities.lines().count(), 5, "{capabilities}");
+
+        let write = |dir| format!("{IN_SANDBOX} sh -c 'touch {dir}/probe && rm {dir}/probe'");
+        self.run(node, &write("/var/lib/proreus"));
+        for dir in [
+            "/etc/kubernetes",
+            "/home",
+            "/root",
+            "/run",
+            "/sys/fs/cgroup",
+            "/tmp",
+            "/usr/local/bin",
+            "/var/lib/kubelet",
+        ] {
+            let error = self.refused(node, &write(dir));
+            assert!(error.contains("Read-only file system"), "{node}: {error}");
+        }
+        for dir in [
+            "/dev/mqueue",
+            "/dev/pts",
+            "/dev/shm",
+            "/run/containerd",
+            "/var/lib/kubelet/pods",
+        ] {
+            let error = self.refused(node, &format!("{IN_SANDBOX} ls {dir}"));
+            assert!(error.contains("Permission denied"), "{node}: {error}");
+        }
+        let sockets = "systemctl show --property RestrictAddressFamilies --value proreus \
+            | tr ' ' '\\n' | sort | xargs";
+        assert_eq!(
+            self.run(node, sockets).trim(),
+            "AF_INET AF_INET6 AF_NETLINK"
+        );
+    }
+
+    /// Checks what the sandbox could break without stopping the proxy.
+    fn check_proxy_in_sandbox(&self, node: &str) {
+        // The first start was before the takeover.
+        let warnings = self.run(node, "journalctl --unit proreus --priority warning");
+        assert!(warnings.contains("kubelet bypasses proreus"), "{warnings}");
+        for failure in [
+            "cannot list this node's addresses",
+            "cannot write the saved list",
+        ] {
+            assert!(!warnings.contains(failure), "{warnings}");
+        }
+        self.wait_for(node, "grep --count :6443 /var/lib/proreus/backends", "1");
+
+        // Now the takeover is in place, and there is a saved list to read.
+        self.run(node, "systemctl restart proreus");
+        let log = "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show \
+            --property InvocationID --value proreus)";
+        let loaded = format!("{log} | grep --count 'loaded credentials'");
+        self.wait_for(node, &loaded, "1");
+        let log = self.run(node, log);
+        for failure in ["bypasses proreus", "cannot read the saved list"] {
+            assert!(!log.contains(failure), "{log}");
+        }
+    }
+
+    /// Replaces kubelet's certificate file in the same way as kubelet does.
+    fn check_certificate_rotation(&self, node: &str) {
+        let loaded = "journalctl --unit proreus | grep --count 'loaded credentials'";
+        // At the start, and after the takeover changed the kubeconfig.
+        self.wait_for(node, loaded, "2");
+        self.run(
+            node,
+            "cd /var/lib/kubelet/pki
+            cp --preserve kubelet-client-current.pem rotated.pem && echo >> rotated.pem
+            ln --symbolic rotated.pem new.pem && mv --no-target-directory new.pem kubelet-client-current.pem",
+        );
+        self.wait_for(node, loaded, "3");
+    }
+
     /// Waits until all of the program's API server connections go to `address`.
     fn wait_for_connections(&self, node: &str, program: &str, address: &str) {
         let script = format!(
@@ -148,6 +234,12 @@ fn installs_switches_and_uninstalls() {
     }
     for program in ["kube-scheduler", "kube-controller"] {
         cluster.wait_for_connections(CONTROL_PLANE, program, PROREUS);
+    }
+
+    for node in NODES {
+        cluster.check_sandbox(node);
+        cluster.check_certificate_rotation(node);
+        cluster.check_proxy_in_sandbox(node);
     }
 
     cluster.run(CONTROL_PLANE, "proreus enable kube-proxy");
