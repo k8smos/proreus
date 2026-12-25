@@ -51,19 +51,19 @@ Improve names and split functions before explaining code in a comment.
 
 - Keep decisions apart from network and time, so that they can be tested alone, like `src/pool.rs`.
 - Start a bug fix with a test that fails because of the bug.
-- Explain in the commit message why a new dependency is needed.
+- Explain in the pull request why a new dependency is needed.
 
 ## Performance
 
-Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `bench/compare.sh`, which compares the working tree with `main`, and include the results in the commit message or pull request. It needs Podman, with more than 2 GB of memory for the build.
+Low CPU and memory use is a main goal. For a change that affects forwarding, health checks or dependencies, run `bench/compare.sh`, which compares the working tree with `main`, and include the results in the pull request. It needs Podman, with more than 2 GB of memory for the build.
 
-## Commits
+## Commits and pull requests
 
 Use [Conventional Commits](https://www.conventionalcommits.org/), for example `feat: watch the API server list`.
 
-Once the first version is released, `main` only changes through pull requests that pass CI. Until then, commit directly.
+`main` only changes through pull requests that pass CI. Each one is squashed into a single commit: the title of the pull request becomes its subject, and the description its body. So write the title as a Conventional Commit, and explain in the description why the change is needed.
 
 ## Releases
 
-1. Set the version in `Cargo.toml` and in the download commands in `docs`, and commit it together with `Cargo.lock`.
-2. Push a tag with the same version, such as `v0.1.0`. When CI passes, GitHub publishes the binaries as a pre-release.
+1. Set the version in `Cargo.toml` and in the download commands in `docs`, together with `Cargo.lock`, and merge it.
+2. Tag that commit on `main` with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
