@@ -4,6 +4,14 @@ A local entry point to the Kubernetes API on every node, so that node components
 
 ## Language
 
+### Contexts
+
+**Forwarding**:
+Bringing node clients to a backend: the backend list, health, choosing backends and cutting connections. It never changes a node or the cluster.
+_Avoid_: proxying, load balancing
+
+The other context is **Takeover**, see [Installation](#installation).
+
 ### Nodes and components
 
 **CP node**:
@@ -39,6 +47,10 @@ _Avoid_: local endpoint, self
 **Passthrough**:
 Forwarding a node client's encrypted traffic to a backend as it is, without terminating TLS.
 _Avoid_: L7 proxy, TLS termination
+
+**Claim**:
+What a connection holds on the backend it was forwarded to, for as long as it is open. Claims count the connections of a backend, and cutting its connections ends them.
+_Avoid_: lease, which is how a node or an API server shows that it is alive
 
 ### Lists of backends
 
@@ -77,6 +89,14 @@ _Avoid_: panic mode
 **Takeover**:
 Making kubelet and other node clients of a node that has already joined the cluster go through the local endpoint. It can be undone.
 _Avoid_: join, bootstrap, migration
+
+**Address**:
+Where a node client connects to reach the API, and the name that it verifies there. It is in the node client's own configuration.
+_Avoid_: endpoint alone, which could be the local or the cluster endpoint
+
+**Original address**:
+The address of a node client before the takeover.
+_Avoid_: old address, previous server
 
 **Restore**:
 Undoing the takeover, so that the node clients use their original address again.
