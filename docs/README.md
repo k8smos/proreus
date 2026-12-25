@@ -16,9 +16,10 @@
 - [Commands](reference/commands.md)
 - [Configuration](reference/configuration.md)
 - [Metrics](reference/metrics.md)
+- [Test and performance results](results.md): what was tested, and how proreus performs, with versions and dates
 
 **Explanation**
 
-- [Design](design.md): how proreus works and why, what was tested, and how it performs
+- [Design](design.md): how proreus works and why
 - [Decisions](adr): why the important choices were made
 - [Glossary](../GLOSSARY.md)

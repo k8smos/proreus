@@ -3,7 +3,7 @@
 Proreus is a small proxy that runs on every node of a kubeadm cluster. It gives kubelet and the other node components a highly available, load-balanced connection to the Kubernetes API servers, without an external load balancer or a virtual IP.
 
 > [!WARNING]
-> Proreus has just finished its proof of concept. All acceptance criteria of the design are met, but it has not been used in production, and commands and configuration may still change. Do not use it for clusters that matter.
+> Proreus has just finished its proof of concept. It met its [acceptance criteria](docs/results.md#acceptance-criteria-of-the-proof-of-concept), but it has not been used in production, and commands and configuration may still change. Do not use it for clusters that matter.
 
 ## What it does
 
@@ -20,7 +20,7 @@ It is written in Rust, and uses about 7 MB of memory.
 - [Try it in kind](docs/tutorials/try-in-kind.md), on your own machine
 - [Install it](docs/how-to/install.md) on the nodes of a cluster
 
-All guides and references are in the [documentation](docs/README.md). The [design](docs/design.md) explains how proreus works and why, what was tested, and how it performs.
+All guides and references are in the [documentation](docs/README.md). The [design](docs/design.md) explains how proreus works and why. The [results](docs/results.md) show what was tested, and how it performs.
 
 To work on proreus itself, see [Contributing](CONTRIBUTING.md).
 
