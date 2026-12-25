@@ -8,5 +8,6 @@ mod kubeconfig;
 mod node_client;
 mod policy;
 
-pub use check::check;
+pub use check::{CHECK_INTERVAL, Checker, render_metrics};
 pub use install::{install, uninstall};
+pub use node_client::KUBECONFIGS;

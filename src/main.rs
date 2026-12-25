@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use proreus::config::{CONFIG, Config};
 use proreus::takeover::kube_proxy;
-use proreus::{forwarding, logging, takeover};
+use proreus::{logging, takeover};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{self, SignalKind};
 use tracing::{Level, info};
@@ -72,12 +72,12 @@ async fn run(path: &str) -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
     info!(listen = %config.listen, "started");
-    takeover::check(config.listen);
 
     let mut terminate = unix::signal(SignalKind::terminate())?;
     let mut interrupt = unix::signal(SignalKind::interrupt())?;
+    let kubeconfigs = Path::new(takeover::KUBECONFIGS);
     tokio::select! {
-        result = forwarding::run(listener, config) => result?,
+        result = proreus::run(listener, config, kubeconfigs, takeover::CHECK_INTERVAL) => result?,
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

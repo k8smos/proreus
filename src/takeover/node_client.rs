@@ -15,8 +15,11 @@ use crate::takeover::policy::OpenConnections;
 /// A static Pod that crashed before may only restart after a back-off.
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
 
+/// Where kubeadm writes the kubeconfigs of node clients.
+pub const KUBECONFIGS: &str = "/etc/kubernetes";
+
 /// A process that reaches the API server through its own kubeconfig.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NodeClient {
     Kubelet,
     Scheduler,
@@ -24,16 +27,19 @@ pub enum NodeClient {
 }
 
 impl NodeClient {
+    /// In the order to take them over.
+    pub const ALL: [Self; 3] = [Self::Kubelet, Self::Scheduler, Self::ControllerManager];
+
     /// The node clients on this node, in the order to take them over.
     pub fn on_this_node() -> Vec<Self> {
-        [Self::Kubelet, Self::Scheduler, Self::ControllerManager]
+        Self::ALL
             .into_iter()
             .filter(|node_client| node_client.kubeconfig().exists())
             .collect()
     }
 
     pub fn kubeconfig(self) -> PathBuf {
-        Path::new("/etc/kubernetes").join(self.file_name())
+        Path::new(KUBECONFIGS).join(self.file_name())
     }
 
     pub fn file_name(self) -> &'static str {

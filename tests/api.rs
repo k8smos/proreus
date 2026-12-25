@@ -7,11 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proreus::config::Config;
+use proreus::config::{self, Config};
 use proreus::forwarding::backends::{Backends, Failure, Policy};
 use proreus::forwarding::credentials::Loader;
 use proreus::forwarding::{discovery, health};
-use proreus::{config, forwarding};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -467,7 +466,11 @@ removed_grace_ms = {}
             saved_list.display(),
             removed_grace.as_millis(),
         );
-        tokio::spawn(forwarding::run(listener, Config::parse(&config).unwrap()));
+        let config = Config::parse(&config).unwrap();
+        let kubeconfigs = cluster.path("kubernetes");
+        tokio::spawn(async move {
+            proreus::run(listener, config, &kubeconfigs, Duration::from_secs(300)).await
+        });
 
         let (mut loader, credentials) = Loader::new(kubeconfig);
         loader.reload().await;
