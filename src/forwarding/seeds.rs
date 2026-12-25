@@ -17,19 +17,40 @@ const RETRY: Duration = Duration::from_secs(1);
 pub async fn run(backends: &Backends, seeds: &[String], known: &[SocketAddr]) {
     backends.update(known, Instant::now());
     loop {
-        let mut lookups = Vec::new();
-        for seed in seeds {
-            let resolved = resolve(seed).await;
-            lookups.push(
-                resolved
-                    .inspect_err(|error| warn!(seed, "cannot use seed: {error:#}"))
-                    .ok(),
-            );
-        }
+        let lookups = resolve_all(seeds).await;
         let addrs = combine(known, lookups, &backends.addrs());
         backends.update(&addrs, Instant::now());
         time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
     }
+}
+
+/// Resolves the seeds again while no known backend is healthy, so that a wrong
+/// backend list cannot cut off the node for good.
+pub async fn retry(backends: &Backends, seeds: &[String]) {
+    loop {
+        backends.none_healthy().await;
+        if backends.any_healthy() {
+            continue;
+        }
+        let addrs = resolve_all(seeds).await.into_iter().flatten().flatten();
+        let addrs: Vec<_> = addrs.collect();
+        backends.add_seeds(&addrs, Instant::now());
+        time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
+    }
+}
+
+/// The addresses of each seed, or `None` if its lookup failed.
+async fn resolve_all(seeds: &[String]) -> Vec<Option<Vec<SocketAddr>>> {
+    let mut lookups = Vec::new();
+    for seed in seeds {
+        let resolved = resolve(seed).await;
+        lookups.push(
+            resolved
+                .inspect_err(|error| warn!(seed, "cannot use seed: {error:#}"))
+                .ok(),
+        );
+    }
+    lookups
 }
 
 async fn resolve(seed: &str) -> Result<Vec<SocketAddr>> {

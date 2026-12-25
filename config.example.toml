@@ -40,5 +40,6 @@ dial_timeout_ms = 2000
 tcp_user_timeout_ms = 30000
 # How long connections survive on a backend that is alive but not ready.
 not_ready_grace_ms = 15000
-# How long connections survive on a backend that left the backend list.
+# How long connections survive on a backend that left the backend list. They
+# survive longer until a healthy backend in the list has passed a check.
 removed_grace_ms = 30000
