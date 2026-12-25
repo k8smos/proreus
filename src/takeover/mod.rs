@@ -6,6 +6,7 @@ mod install;
 pub mod kube_proxy;
 mod kubeconfig;
 mod node_client;
+mod policy;
 
 pub use check::check;
 pub use install::{install, uninstall};

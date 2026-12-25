@@ -20,7 +20,8 @@ use tokio::{net, time};
 use crate::config::{CONFIG, Config};
 use crate::takeover::kubeconfig::{self, Address};
 use crate::takeover::node_client::{self, NodeClient};
-use crate::takeover::{cluster, kube_proxy};
+use crate::takeover::policy::Step;
+use crate::takeover::{cluster, kube_proxy, policy};
 
 const UNIT: &str = "/etc/systemd/system/proreus.service";
 const UNIT_TEXT: &str = include_str!("../../deploy/proreus.service");
@@ -114,11 +115,12 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     for node_client in node_clients {
         let path = node_client.kubeconfig();
         let original = kubeconfig::read(&path)?;
-        if original.uses(config.listen) {
-            // An interrupted run may have changed the file without a restart.
-            if !node_client.is_connected(config.listen)? {
-                node_client.restart(&[config.listen]).await?;
-            }
+        let connected = node_client.is_connected(config.listen)?;
+        let step = policy::takeover_step(&original, config.listen, connected);
+        if step == Step::OnlyRestart {
+            node_client.restart(&[config.listen]).await?;
+        }
+        if step != Step::ChangeAddress {
             println!("{} already uses proreus.", node_client.process());
             continue;
         }
@@ -214,13 +216,11 @@ pub async fn uninstall() -> Result<()> {
     for node_client in NodeClient::on_this_node() {
         let path = node_client.kubeconfig();
         let current = kubeconfig::read(&path)?;
-        let original = if current.uses(config.listen) {
-            original(node_client, &local).await?
-        } else if node_client.is_connected(config.listen)? {
-            // An interrupted run may have changed the file without a restart.
-            current
-        } else {
-            continue;
+        let connected = node_client.is_connected(config.listen)?;
+        let original = match policy::restore_step(&current, config.listen, connected) {
+            Step::ChangeAddress => original(node_client, &local).await?,
+            Step::OnlyRestart => current,
+            Step::Nothing => continue,
         };
         ensure!(
             !original.uses(config.listen),

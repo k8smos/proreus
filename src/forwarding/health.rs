@@ -41,15 +41,20 @@ pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Cred
             }
         }
         check_all(&backends, &options, &tls).await;
-        let interval = if backends.any_healthy() {
-            options.interval_ms
-        } else {
-            options.all_unhealthy_interval_ms
-        };
+        let interval = interval_ms(&options, backends.any_healthy());
         tokio::select! {
             () = time::sleep(jitter(interval)) => {}
             () = backends.backend_added() => {}
         }
+    }
+}
+
+/// Checks more often while no backend is healthy, to recover faster.
+fn interval_ms(options: &Health, any_healthy: bool) -> u64 {
+    if any_healthy {
+        options.interval_ms
+    } else {
+        options.all_unhealthy_interval_ms
     }
 }
 
@@ -78,37 +83,60 @@ async fn check_all(backends: &Backends, options: &Health, tls: &TlsConnector) {
     backends.sweep(Instant::now());
 }
 
-/// Checks one API server.
-///
+/// What an API server did with a check.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// The HTTP status code.
+    Status(u16),
+    /// It completed the TLS handshake, but did not answer in time.
+    Late,
+    /// Refused, no TLS handshake in time, or the connection broke.
+    None,
+}
+
 /// A refused request (401 or 403) counts as healthy: the server did answer. A
-/// server that completes the TLS handshake but does not answer in time is alive,
-/// only slow: while etcd hangs, `/readyz` can take longer than the limit.
+/// late one is alive, only slow: while etcd hangs, `/readyz` can take longer
+/// than the limit.
+fn judge(answer: Answer) -> Result<(), Failure> {
+    match answer {
+        Answer::Status(200 | 401 | 403) => Ok(()),
+        Answer::Status(_) | Answer::Late => Err(Failure::NotReady),
+        Answer::None => Err(Failure::NoResponse),
+    }
+}
+
+/// Checks one API server.
 pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Result<(), Failure> {
+    let answer = ask(addr, tls, limit).await;
+    let result = judge(answer);
+    if let (Answer::Status(status), Err(_)) = (answer, result) {
+        debug!(backend = %addr, status, "health check failed");
+    }
+    result
+}
+
+async fn ask(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Answer {
     let deadline = time::Instant::now() + limit;
     let mut stream = match time::timeout_at(deadline, connect(addr, tls)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            return Err(Failure::NoResponse);
+            return Answer::None;
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out while connecting");
-            return Err(Failure::NoResponse);
+            return Answer::None;
         }
     };
     match time::timeout_at(deadline, request(&mut stream)).await {
-        Ok(Ok(200 | 401 | 403)) => Ok(()),
-        Ok(Ok(status)) => {
-            debug!(backend = %addr, status, "health check failed");
-            Err(Failure::NotReady)
-        }
+        Ok(Ok(status)) => Answer::Status(status),
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            Err(Failure::NoResponse)
+            Answer::None
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out after the TLS handshake");
-            Err(Failure::NotReady)
+            Answer::Late
         }
     }
 }
@@ -203,6 +231,21 @@ impl ServerCertVerifier for NoVerification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_answer_that_is_not_ready_or_late_means_not_ready() {
+        for (answer, expected) in [
+            (Answer::Status(200), Ok(())),
+            (Answer::Status(401), Ok(())),
+            (Answer::Status(403), Ok(())),
+            (Answer::Status(500), Err(Failure::NotReady)),
+            (Answer::Status(429), Err(Failure::NotReady)),
+            (Answer::Late, Err(Failure::NotReady)),
+            (Answer::None, Err(Failure::NoResponse)),
+        ] {
+            assert_eq!(judge(answer), expected, "{answer:?}");
+        }
+    }
 
     #[test]
     fn parses_the_status() {

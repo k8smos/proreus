@@ -1,6 +1,6 @@
 //! The node clients that proreus takes over: restarting them, and proving that they are connected.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::time;
 
+use crate::takeover::policy::OpenConnections;
+
 /// A static Pod that crashed before may only restart after a back-off.
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
-/// A connection that fails TLS or authentication does not live this long.
-const STABLE: Duration = Duration::from_secs(10);
 
 /// A process that reaches the API server through its own kubeconfig.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,21 +79,18 @@ impl NodeClient {
 
     async fn wait_until_connected(self, old: &HashSet<u32>, servers: &[SocketAddr]) -> Result<()> {
         let deadline = Instant::now() + RESTART_LIMIT;
-        let mut since: HashMap<u64, Instant> = HashMap::new();
+        let mut connections = OpenConnections::default();
         while Instant::now() < deadline {
             let table = fs::read_to_string("/proc/self/net/tcp")?;
             let connected = established(&table, servers);
-            let current: HashSet<u64> = self
+            let open: HashSet<u64> = self
                 .pids()
                 .difference(old)
                 .flat_map(|&pid| sockets(pid))
                 .filter(|inode| connected.contains(inode))
                 .collect();
-            since.retain(|inode, _| current.contains(inode));
-            for inode in current {
-                since.entry(inode).or_insert_with(Instant::now);
-            }
-            if since.values().any(|start| start.elapsed() >= STABLE) {
+            connections.update(&open, Instant::now());
+            if connections.any_stable(Instant::now()) {
                 return Ok(());
             }
             time::sleep(Duration::from_secs(1)).await;
