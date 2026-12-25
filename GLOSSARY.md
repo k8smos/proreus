@@ -8,7 +8,7 @@ A local entry point to the Kubernetes API on every node, so that node components
 
 **Forwarding**:
 Bringing node clients to a backend: the backend list, health, choosing backends and cutting connections. It never changes a node or the cluster.
-_Avoid_: proxying, load balancing
+_Avoid_: load balancing
 
 The other context is **Takeover**, see [Installation](#installation).
 

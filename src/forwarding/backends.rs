@@ -33,7 +33,8 @@ pub struct Policy {
 /// The backends and their state.
 pub struct Backends {
     policy: Policy,
-    known: Mutex<Vec<Backend>>,
+    /// The backend list and the removed backends.
+    all: Mutex<Vec<Backend>>,
     changed: Notify,
     rejected: AtomicU64,
     list_received_at: AtomicU64,
@@ -139,7 +140,7 @@ impl Backends {
     pub fn new(policy: Policy) -> Self {
         Self {
             policy,
-            known: Mutex::default(),
+            all: Mutex::default(),
             changed: Notify::new(),
             rejected: AtomicU64::new(0),
             list_received_at: AtomicU64::new(0),
@@ -147,7 +148,7 @@ impl Backends {
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Backend>> {
-        self.known
+        self.all
             .lock()
             .expect("nothing panics while holding the lock")
     }

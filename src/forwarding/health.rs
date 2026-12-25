@@ -91,7 +91,7 @@ enum Answer {
     /// It completed the TLS handshake, but did not answer in time.
     Late,
     /// Refused, no TLS handshake in time, or the connection broke.
-    None,
+    NoResponse,
 }
 
 /// A refused request (401 or 403) counts as healthy: the server did answer. A
@@ -101,7 +101,7 @@ fn judge(answer: Answer) -> Result<(), Failure> {
     match answer {
         Answer::Status(200 | 401 | 403) => Ok(()),
         Answer::Status(_) | Answer::Late => Err(Failure::NotReady),
-        Answer::None => Err(Failure::NoResponse),
+        Answer::NoResponse => Err(Failure::NoResponse),
     }
 }
 
@@ -121,18 +121,18 @@ async fn ask(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Answer {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            return Answer::None;
+            return Answer::NoResponse;
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out while connecting");
-            return Answer::None;
+            return Answer::NoResponse;
         }
     };
     match time::timeout_at(deadline, request(&mut stream)).await {
         Ok(Ok(status)) => Answer::Status(status),
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            Answer::None
+            Answer::NoResponse
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out after the TLS handshake");
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_answer_that_is_not_ready_or_late_means_not_ready() {
+    fn tells_not_ready_from_no_response() {
         for (answer, expected) in [
             (Answer::Status(200), Ok(())),
             (Answer::Status(401), Ok(())),
@@ -241,7 +241,7 @@ mod tests {
             (Answer::Status(500), Err(Failure::NotReady)),
             (Answer::Status(429), Err(Failure::NotReady)),
             (Answer::Late, Err(Failure::NotReady)),
-            (Answer::None, Err(Failure::NoResponse)),
+            (Answer::NoResponse, Err(Failure::NoResponse)),
         ] {
             assert_eq!(judge(answer), expected, "{answer:?}");
         }

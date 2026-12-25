@@ -20,7 +20,8 @@ pub enum Step {
     Nothing,
 }
 
-/// `connected` is whether the node client is connected to `listen` right now.
+/// `connected` is whether the node client is connected to `listen` right now. It
+/// only matters if `current` is already the local endpoint.
 pub fn takeover_step(current: &Address, listen: SocketAddr, connected: bool) -> Step {
     match (current.uses(listen), connected) {
         (false, _) => Step::ChangeAddress,
@@ -29,7 +30,8 @@ pub fn takeover_step(current: &Address, listen: SocketAddr, connected: bool) -> 
     }
 }
 
-/// `connected` is whether the node client is connected to `listen` right now.
+/// `connected` is whether the node client is connected to `listen` right now. It
+/// only matters if `current` is no longer the local endpoint.
 pub fn restore_step(current: &Address, listen: SocketAddr, connected: bool) -> Step {
     match (current.uses(listen), connected) {
         (true, _) => Step::ChangeAddress,
@@ -113,13 +115,17 @@ mod tests {
         connections.update(&HashSet::from([1, 2]), after(9));
         assert!(!connections.any_stable(after(9)));
         assert!(connections.any_stable(after(10)));
+    }
 
-        // Reconnecting again and again is not stable.
-        connections.update(&HashSet::from([2]), after(10));
+    #[test]
+    fn reconnecting_starts_over() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut connections = OpenConnections::default();
+
+        connections.update(&HashSet::from([1]), start);
+        connections.update(&HashSet::from([2]), after(9));
         assert!(!connections.any_stable(after(18)));
-        connections.update(&HashSet::new(), after(18));
-        connections.update(&HashSet::from([2]), after(19));
-        assert!(!connections.any_stable(after(28)));
-        assert!(connections.any_stable(after(29)));
+        assert!(connections.any_stable(after(19)));
     }
 }

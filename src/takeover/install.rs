@@ -115,14 +115,16 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     for node_client in node_clients {
         let path = node_client.kubeconfig();
         let original = kubeconfig::read(&path)?;
-        let connected = node_client.is_connected(config.listen)?;
-        let step = policy::takeover_step(&original, config.listen, connected);
-        if step == Step::OnlyRestart {
-            node_client.restart(&[config.listen]).await?;
-        }
-        if step != Step::ChangeAddress {
-            println!("{} already uses proreus.", node_client.process());
-            continue;
+        let connected = original.uses(config.listen) && node_client.is_connected(config.listen)?;
+        match policy::takeover_step(&original, config.listen, connected) {
+            Step::ChangeAddress => {}
+            step @ (Step::OnlyRestart | Step::Nothing) => {
+                if step == Step::OnlyRestart {
+                    node_client.restart(&[config.listen]).await?;
+                }
+                println!("{} already uses proreus.", node_client.process());
+                continue;
+            }
         }
         println!("Taking over {} ...", node_client.process());
         create(&original_path(node_client), &original.to_toml())?;
@@ -216,7 +218,7 @@ pub async fn uninstall() -> Result<()> {
     for node_client in NodeClient::on_this_node() {
         let path = node_client.kubeconfig();
         let current = kubeconfig::read(&path)?;
-        let connected = node_client.is_connected(config.listen)?;
+        let connected = !current.uses(config.listen) && node_client.is_connected(config.listen)?;
         let original = match policy::restore_step(&current, config.listen, connected) {
             Step::ChangeAddress => original(node_client, &local).await?,
             Step::OnlyRestart => current,
