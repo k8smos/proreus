@@ -1,30 +1,33 @@
-//! Health checks and discovery against a fake API server.
+//! Health checks, discovery and the whole proxy against fake API servers.
 
 #![allow(clippy::unwrap_used)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use proreus::config::Config;
 use proreus::credentials::Loader;
 use proreus::pool::{Failure, Policy, Pool};
-use proreus::{config, discovery, health};
+use proreus::{config, discovery, health, proxy};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time;
-use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const LIMIT: Duration = Duration::from_millis(500);
+/// Reserved for documentation, so nothing answers there.
+const DEAD_IP: &str = "192.0.2.1";
 
 /// A certificate authority, plus a kubeconfig signed by it.
 ///
@@ -104,7 +107,11 @@ current-context: node@test
 }
 
 async fn listen() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    listen_on(Ipv4Addr::LOCALHOST.into()).await
+}
+
+async fn listen_on(ip: IpAddr) -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     (listener, addr)
 }
@@ -262,35 +269,42 @@ struct Sent {
     events: u32,
 }
 
-/// Serves the EndpointSlice with the addresses in `ips`.
-async fn slice_server(
+/// Serves `/readyz` and the EndpointSlice, only to clients with a certificate.
+fn start_api_server(
     cluster: &Cluster,
-    ips: watch::Receiver<Vec<&'static str>>,
-) -> (SocketAddr, watch::Receiver<Sent>) {
+    listener: TcpListener,
+    slice: watch::Receiver<Value>,
+) -> watch::Receiver<Sent> {
     let acceptor = cluster.acceptor();
-    let (listener, addr) = listen().await;
     let (sent, sent_receiver) = watch::channel(Sent::default());
     let sent = Arc::new(sent);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (acceptor, ips, sent) = (acceptor.clone(), ips.clone(), sent.clone());
+            let (acceptor, slice, sent) = (acceptor.clone(), slice.clone(), sent.clone());
             tokio::spawn(async move {
-                let mut stream = acceptor.accept(stream).await.unwrap();
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
                 let authenticated = stream.get_ref().1.peer_certificates().is_some();
                 assert!(authenticated, "the client must present its certificate");
-                serve_slice(&mut stream, ips, &sent).await;
+                serve_api(&mut stream, slice, &sent).await;
             });
         }
     });
-    (addr, sent_receiver)
+    sent_receiver
 }
 
-async fn serve_slice(
+async fn serve_api(
     stream: &mut TlsStream<TcpStream>,
-    mut ips: watch::Receiver<Vec<&'static str>>,
+    mut slice: watch::Receiver<Value>,
     sent: &watch::Sender<Sent>,
 ) {
     while let Some(request) = read_request(stream).await {
+        if request == "GET /readyz HTTP/1.1" {
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(response.as_bytes()).await.unwrap();
+            continue;
+        }
         assert!(
             request.contains("fieldSelector=metadata.name%3Dkubernetes"),
             "RBAC with `resourceNames` would refuse {request}"
@@ -298,8 +312,8 @@ async fn serve_slice(
         if request.contains("watch=true") {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
             stream.write_all(head.as_bytes()).await.unwrap();
-            while ips.changed().await.is_ok() {
-                let event = json!({"type": "MODIFIED", "object": slice(&ips.borrow_and_update())});
+            while slice.changed().await.is_ok() {
+                let event = json!({"type": "MODIFIED", "object": *slice.borrow_and_update()});
                 let event = format!("{event}\n");
                 let chunk = format!("{:x}\r\n{event}\r\n", event.len());
                 if stream.write_all(chunk.as_bytes()).await.is_err() {
@@ -313,7 +327,7 @@ async fn serve_slice(
             "apiVersion": "discovery.k8s.io/v1",
             "kind": "EndpointSliceList",
             "metadata": {"resourceVersion": "1"},
-            "items": [slice(&ips.borrow_and_update())],
+            "items": [*slice.borrow_and_update()],
         });
         let list = list.to_string();
         let head = format!(
@@ -325,14 +339,14 @@ async fn serve_slice(
     }
 }
 
-fn slice(ips: &[&str]) -> serde_json::Value {
+fn slice(ips: &[&str], port: u16) -> Value {
     json!({
         "apiVersion": "discovery.k8s.io/v1",
         "kind": "EndpointSlice",
         "metadata": {"name": "kubernetes", "namespace": "default", "resourceVersion": "2"},
         "addressType": "IPv4",
         "endpoints": ips.iter().map(|ip| json!({"addresses": [ip]})).collect::<Vec<_>>(),
-        "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+        "ports": [{"name": "https", "port": port, "protocol": "TCP"}],
     })
 }
 
@@ -367,8 +381,9 @@ async fn wait_for_backends(pool: &Pool, expected: &[&str]) {
 #[tokio::test]
 async fn follows_the_api_server_list() {
     let cluster = Cluster::new();
-    let (ips, ips_receiver) = watch::channel(vec!["10.0.0.1", "10.0.0.2"]);
-    let (server, mut sent) = slice_server(&cluster, ips_receiver).await;
+    let (list, list_receiver) = watch::channel(slice(&["10.0.0.1", "10.0.0.2"], 6443));
+    let (listener, server) = listen().await;
+    let mut sent = start_api_server(&cluster, listener, list_receiver);
     let saved_list = cluster.path("state/backends");
     std::fs::create_dir(cluster.path("state")).unwrap();
     std::fs::write(&saved_list, "10.0.0.8:6443\n").unwrap();
@@ -394,20 +409,20 @@ async fn follows_the_api_server_list() {
     wait_for_backends(&pool, &["10.0.0.1", "10.0.0.2"]).await;
 
     pool.sweep(Instant::now());
-    ips.send_replace(vec!["10.0.0.2", "10.0.0.3"]);
+    list.send_replace(slice(&["10.0.0.2", "10.0.0.3"], 6443));
     wait_for_backends(&pool, &["10.0.0.2", "10.0.0.3"]).await;
     let saved = std::fs::read_to_string(&saved_list).unwrap();
     assert_eq!(saved, "10.0.0.2:6443\n10.0.0.3:6443\n");
 
     let events = sent.borrow_and_update().events;
-    ips.send_replace(vec![]);
+    list.send_replace(slice(&[], 6443));
     wait_until_sent(&mut sent, |sent| sent.events > events).await;
     let time_to_apply_the_event = Duration::from_millis(100);
     time::sleep(time_to_apply_the_event).await;
     wait_for_backends(&pool, &["10.0.0.2", "10.0.0.3"]).await;
     assert_eq!(std::fs::read_to_string(&saved_list).unwrap(), saved);
 
-    ips.send_replace(vec!["10.0.0.2"]);
+    list.send_replace(slice(&["10.0.0.2"], 6443));
     wait_for_backends(&pool, &["10.0.0.2"]).await;
 
     assert_eq!(
@@ -418,4 +433,137 @@ async fn follows_the_api_server_list() {
     cluster.renew_client_certificate();
     loader.reload().await;
     wait_until_sent(&mut sent, |sent| sent.lists == 2).await;
+}
+
+/// A node whose clients use a proxy that runs as a whole.
+///
+/// The times are short, but like the defaults, a dead backend is noticed before
+/// `removed_grace` ends.
+struct Node {
+    local_endpoint: SocketAddr,
+    saved_list: PathBuf,
+    tls: TlsConnector,
+}
+
+impl Node {
+    async fn start(cluster: &Cluster, seed: SocketAddr, removed_grace: Duration) -> Self {
+        let (listener, local_endpoint) = listen().await;
+        let (kubeconfig, saved_list) = (cluster.path("kubeconfig"), cluster.path("backends"));
+        let config = format!(
+            "
+seeds = ['{seed}']
+kubeconfig = '{}'
+saved_list = '{}'
+[health]
+interval_ms = 20
+all_unhealthy_interval_ms = 20
+timeout_ms = 200
+[connection]
+dial_timeout_ms = 200
+removed_grace_ms = {}
+",
+            kubeconfig.display(),
+            saved_list.display(),
+            removed_grace.as_millis(),
+        );
+        tokio::spawn(proxy::run(listener, Config::parse(&config).unwrap()));
+
+        let (mut loader, credentials) = Loader::new(kubeconfig);
+        loader.reload().await;
+        let tls = health::connector(credentials.borrow().as_ref()).unwrap();
+        Self {
+            local_endpoint,
+            saved_list,
+            tls,
+        }
+    }
+
+    /// Sends one request through the proxy, like a node client.
+    async fn reaches_the_api(&self) -> bool {
+        health::check(self.local_endpoint, &self.tls, LIMIT)
+            .await
+            .is_ok()
+    }
+
+    async fn wait_until_it_reaches_the_api(&self) {
+        let reached = async {
+            while !self.reaches_the_api().await {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("the node should reach the API again");
+    }
+
+    /// The saved list shows which backend list the proxy received.
+    async fn wait_for_list(&self, expected: &[SocketAddr]) {
+        let mut expected = expected.to_vec();
+        expected.sort();
+        let expected: String = expected.iter().map(|addr| format!("{addr}\n")).collect();
+        let received = async {
+            while std::fs::read_to_string(&self.saved_list).ok().as_ref() != Some(&expected) {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        time::timeout(Duration::from_secs(5), received)
+            .await
+            .expect("the proxy should have received the list by now");
+    }
+}
+
+/// An address of this machine that proreus accepts as a backend.
+fn host_ip() -> IpAddr {
+    let interfaces = if_addrs::get_if_addrs().unwrap();
+    let mut ips = interfaces.iter().map(|interface| interface.ip());
+    ips.find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        .expect("these tests need an IPv4 address that is not loopback")
+}
+
+#[tokio::test]
+async fn whole_proxy_forwards_to_a_backend_that_serves_the_list() {
+    let cluster = Cluster::new();
+    let (listener, server) = listen_on(host_ip()).await;
+    let ip = server.ip().to_string();
+    let (_list, list_receiver) = watch::channel(slice(&[&ip], server.port()));
+    start_api_server(&cluster, listener, list_receiver);
+
+    let node = Node::start(&cluster, server, Duration::from_secs(30)).await;
+    node.wait_for_list(&[server]).await;
+    assert!(node.reaches_the_api().await);
+}
+
+/// The list shrinks to a dead backend, and is corrected later.
+async fn assert_recovery_from_wrong_list(corrected_after: Duration, removed_grace: Duration) {
+    let cluster = Cluster::new();
+    let (listener, healthy) = listen_on(host_ip()).await;
+    let ip = healthy.ip().to_string();
+    let dead = SocketAddr::new(DEAD_IP.parse().unwrap(), healthy.port());
+    let (list, list_receiver) = watch::channel(slice(&[&ip, DEAD_IP], healthy.port()));
+    start_api_server(&cluster, listener, list_receiver);
+    let node = Node::start(&cluster, healthy, removed_grace).await;
+    node.wait_for_list(&[healthy, dead]).await;
+
+    list.send_replace(slice(&[DEAD_IP], healthy.port()));
+    node.wait_for_list(&[dead]).await;
+    time::sleep(corrected_after).await;
+    list.send_replace(slice(&[&ip, DEAD_IP], healthy.port()));
+
+    node.wait_until_it_reaches_the_api().await;
+    node.wait_for_list(&[healthy, dead]).await;
+}
+
+#[tokio::test]
+async fn whole_proxy_recovers_when_a_wrong_list_is_corrected_within_the_grace_period() {
+    let time_to_notice_the_dead_backend = Duration::from_secs(1);
+    assert_recovery_from_wrong_list(time_to_notice_the_dead_backend, Duration::from_secs(30)).await;
+}
+
+#[tokio::test]
+#[ignore = "the node stays cut off, see https://github.com/k8smos/proreus/issues/8"]
+async fn whole_proxy_recovers_when_a_wrong_list_is_corrected_after_the_grace_period() {
+    let longer_than_noticing_the_dead_backend = Duration::from_millis(1500);
+    let time_to_cut_the_watch = Duration::from_secs(3);
+    assert_recovery_from_wrong_list(time_to_cut_the_watch, longer_than_noticing_the_dead_backend)
+        .await;
 }
