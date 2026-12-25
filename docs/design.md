@@ -90,7 +90,7 @@ All options exist in systemd 249. An older version ignores the ones that it does
 
 What remains possible:
 
-- **A compromised proxy can still read kubelet's credentials** and act as this node. It can read all other files of root as well. On a CP node, these include `admin.conf` and the keys of the cluster CA, which give full control of the cluster.
+- **A compromised proxy can still read kubelet's credentials** and act as this node. It can read all other files of root as well. On a CP node, these include `admin.conf`, `controller-manager.conf` and the private key of the cluster CA, which give full control of the cluster. [ADR-0005](./adr/0005-sandboxed-root-with-kubelet-credentials.md#why-the-first-version-accepts-the-risk-on-cp-nodes) explains why the first version accepts this.
 - Other file systems that are mounted while Proreus runs are writable until its next start. This includes the containers of a runtime other than containerd, if it mounts them elsewhere, and the volumes of Pods if `/var/lib/kubelet/pods` did not exist when Proreus started.
 - It can send signals to other processes of root, and access those that have no capabilities either, such as some containers.
 

@@ -57,7 +57,7 @@ Once all nodes have proreus, [switch kube-proxy](switch-kube-proxy.md) or [Ciliu
 
 The service runs as root, but in a sandbox: it has no capabilities, and its file system is read-only except for `/var/lib/proreus`. This makes it hard to change the node through a compromised proxy.
 
-It does not protect secrets. A compromised proxy can still read kubelet's credentials and act as the node. On a control plane node, it can also read `/etc/kubernetes/admin.conf` and the keys of the cluster CA. The [design](../design.md#sandbox) lists what else remains possible.
+It does not protect secrets. A compromised proxy can still read kubelet's credentials and act as the node. On a control plane node, it can also read `admin.conf`, `controller-manager.conf` and the private key of the cluster CA, and so control the whole cluster. The [design](../design.md#sandbox) lists what else remains possible.
 
 ## Update proreus
 
