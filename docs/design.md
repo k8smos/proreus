@@ -110,7 +110,7 @@ The rules in detail:
 - An unhealthy backend gets no new connections. What happens to its existing ones depends on the cause:
   - **No response** (connection refused, or no TLS handshake before the timeout): cut them at once, so that node clients reconnect.
   - **Not ready** (`/readyz` fails, or does not answer in time after the TLS handshake): keep them, and cut them if the backend has not recovered after 15 seconds. This avoids mass reconnects while an API server is [briefly unstable](results.md#in-kind). It must not take longer: a node that hangs on such a backend becomes `NotReady` about 50 seconds after its last heartbeat.
-- A backend that leaves the list gets no new connections while a listed one is healthy. It is dropped, and its existing connections are cut, once it has been gone for 30 seconds and a healthy backend in the list has passed a health check since it was listed. Being assumed healthy is not enough: a dead backend may only be noticed after the 30 seconds.
+- A backend that leaves the list gets no new connections as long as a healthy one in the list can be reached. It is dropped, and its existing connections are cut, once it has been gone for 30 seconds and a healthy backend in the list has passed its latest health check since it was listed. Counting as healthy is not enough: a dead backend may only be noticed after the 30 seconds. This also applies to unhealthy removed backends, because nothing better is known yet.
 - The 30 seconds are there so that a brief change of the list causes no reconnects: while a CP node recovers, the EndpointSlice can [miss backends that still work](results.md#tests-of-the-architecture-with-local-apiserver-lb). Health checks go on until the backend is dropped, so that connections to a dead backend are still cut at once. Without them, they [hung for 30 seconds](results.md#in-the-lab).
 - Forwarded connections set `TCP_USER_TIMEOUT` to 30 seconds: a connection is closed when sent data stays unacknowledged for that long. This covers network failures that health checks do not see.
 - When no known backend is healthy, fail open: keep forwarding and cut nothing. A CP node still tries its local backend first. Once a backend recovers, connections to the ones that are still unhealthy are cut.
@@ -217,7 +217,7 @@ Install on a CP node first, so that the permissions exist for all nodes, and do 
 4. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
 5. Removes the annotation, the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
 
-Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list. Seeds that resolve to loopback are always rejected.
+Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list, and again while no known backend is healthy. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
@@ -288,6 +288,7 @@ Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`,
 
 - The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
 - Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.
+- The metrics for each backend only cover the backend list. When every listed backend is unhealthy but connections are not rejected, a removed backend may be in use.
 - The format is written without a library, because there are only a few plain numbers. Histograms, such as for latency, would be a reason to use one.
 
 A takeover that is no longer in place at startup is logged as a warning.

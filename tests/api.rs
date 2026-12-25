@@ -452,8 +452,7 @@ async fn follows_the_api_server_list() {
 
 /// A node whose clients use a proxy that runs as a whole.
 ///
-/// The times are short, but like the defaults, a dead backend is noticed before
-/// `removed_grace` ends.
+/// The times are short: a dead backend is noticed after less than a second.
 struct Node {
     local_endpoint: SocketAddr,
     saved_list: PathBuf,
@@ -555,7 +554,7 @@ async fn assert_recovery_from_wrong_list(corrected_after: Duration, removed_grac
     let ip = healthy.ip().to_string();
     let dead = SocketAddr::new(DEAD_IP.parse().unwrap(), healthy.port());
     let (list, list_receiver) = watch::channel(slice(&[&ip, DEAD_IP], healthy.port()));
-    start_api_server(&cluster, listener, list_receiver);
+    let server = start_api_server(&cluster, listener, list_receiver);
     let node = Node::start(&cluster, healthy, removed_grace).await;
     node.wait_for_list(&[healthy, dead]).await;
 
@@ -566,6 +565,11 @@ async fn assert_recovery_from_wrong_list(corrected_after: Duration, removed_grac
 
     node.wait_until_it_reaches_the_api().await;
     node.wait_for_list(&[healthy, dead]).await;
+    assert_eq!(
+        server.sent.borrow().watches,
+        1,
+        "the healthy backend should have been kept, not found again through the seed"
+    );
 }
 
 #[tokio::test]

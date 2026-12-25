@@ -35,4 +35,4 @@ How often proreus requests `/readyz` from each API server, and what follows from
 | `dial_timeout_ms` | `2000` | Limit for connecting to an API server, before the next one is tried |
 | `tcp_user_timeout_ms` | `30000` | Closes a connection when sent data stays unacknowledged for this long |
 | `not_ready_grace_ms` | `15000` | How long connections stay on an API server that is alive but not ready |
-| `removed_grace_ms` | `30000` | How long connections stay on an API server that left the list. They stay longer until a healthy one in the list has passed a check |
+| `removed_grace_ms` | `30000` | How long connections stay on an API server that left the list. They stay longer until a healthy one in the list passes its checks |

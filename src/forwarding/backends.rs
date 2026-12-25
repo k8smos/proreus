@@ -55,8 +55,10 @@ struct Backend {
     local: bool,
     health: Health,
     removed_at: Option<Instant>,
-    /// Being healthy does not imply this: a new backend is only assumed to be.
-    passed_check_since_listed: bool,
+    /// The latest check since the backend was listed, false before the first one.
+    /// Being healthy does not imply this: a new backend is only assumed to be,
+    /// and a failing one still counts as healthy for a few checks.
+    passed_last_check: bool,
     connections: Arc<AtomicUsize>,
     connect_failures: u64,
     /// Dropping the sender cuts every connection that holds a receiver.
@@ -107,7 +109,7 @@ impl Backend {
             local: false,
             health: Health::Healthy { failures: 0 },
             removed_at: None,
-            passed_check_since_listed: false,
+            passed_last_check: false,
             connections: Arc::default(),
             connect_failures: 0,
             cut: watch::Sender::new(()),
@@ -173,7 +175,7 @@ impl Backends {
                 (true, Some(_)) => {
                     info!(backend = %backend.addr, "backend returned");
                     backend.removed_at = None;
-                    backend.passed_check_since_listed = false;
+                    backend.passed_last_check = false;
                 }
                 (false, None) => {
                     info!(backend = %backend.addr, "backend removed");
@@ -191,12 +193,12 @@ impl Backends {
         }
     }
 
-    /// Adds what the seeds resolved to while no known backend is healthy. This
+    /// Adds the backends that the seeds resolved to while no known backend is healthy. This
     /// does not change the backend list, or the state of known backends.
     ///
     /// The new ones count as unhealthy until health checks prove otherwise:
     /// connections must not be cut in favor of a backend that may be dead.
-    pub fn add_seeds(&self, addrs: &[SocketAddr], now: Instant) {
+    pub fn add_unproven(&self, addrs: &[SocketAddr], now: Instant) {
         let mut backends = self.lock();
         for &addr in addrs {
             if !backends.iter().any(|b| b.addr == addr) {
@@ -216,7 +218,7 @@ impl Backends {
     }
 
     /// Resolves when a sweep found no healthy backend since the last call.
-    pub async fn none_healthy(&self) {
+    pub async fn no_healthy_backend(&self) {
         self.none_healthy.notified().await;
     }
 
@@ -328,9 +330,7 @@ impl Backends {
         let Some(backend) = backends.iter_mut().find(|b| b.addr == addr) else {
             return;
         };
-        if result.is_ok() && backend.listed() {
-            backend.passed_check_since_listed = true;
-        }
+        backend.passed_last_check = result.is_ok();
         match (&mut backend.health, result) {
             (Health::Healthy { failures }, Ok(())) => *failures = 0,
             (Health::Healthy { failures }, Err(failure)) => {
@@ -368,7 +368,7 @@ impl Backends {
     /// Cuts the connections that must not stay. Call after recording a round of results.
     ///
     /// - Removed backends: after the grace period, once a healthy backend in the
-    ///   list has passed a check since it was listed. They are then forgotten.
+    ///   list has passed its latest check since it was listed. They are then forgotten.
     /// - Unhealthy backends that do not respond: at once.
     /// - Unhealthy backends that respond: after the grace period.
     ///
@@ -384,7 +384,7 @@ impl Backends {
 
         let list_works = backends
             .iter()
-            .any(|b| b.listed() && b.healthy() && b.passed_check_since_listed);
+            .any(|b| b.listed() && b.healthy() && b.passed_last_check);
         backends.retain_mut(|backend| {
             let remove = list_works
                 && backend
@@ -663,6 +663,21 @@ mod tests {
     }
 
     #[test]
+    fn removed_backend_stays_while_the_listed_one_starts_to_fail() {
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        backends.update(&[addr(2)], now);
+        backends.record(addr(2), Ok(()), now);
+        backends.record(addr(2), Err(NoResponse), now + REMOVED_GRACE);
+        backends.sweep(now + REMOVED_GRACE);
+        assert!(!is_cut(&claim));
+
+        backends.record(addr(2), Ok(()), now + REMOVED_GRACE);
+        backends.sweep(now + REMOVED_GRACE);
+        assert!(is_cut(&claim));
+    }
+
+    #[test]
     fn a_check_passed_before_a_backend_was_listed_again_does_not_count() {
         let (backends, now) = backends(2);
         backends.record(addr(2), Ok(()), now);
@@ -703,7 +718,7 @@ mod tests {
         let claim = claim_on(&backends, 1);
         fail(&backends, 1, NoResponse, now);
 
-        backends.add_seeds(&[addr(1), addr(2)], now);
+        backends.add_unproven(&[addr(1), addr(2)], now);
         backends.sweep(now);
         assert_eq!(backends.addrs(), [addr(1)]);
         assert!(!backends.any_healthy());
@@ -719,7 +734,7 @@ mod tests {
     fn retried_seed_is_forgotten_once_the_list_works_again() {
         let (backends, now) = backends(1);
         fail(&backends, 1, NoResponse, now);
-        backends.add_seeds(&[addr(2)], now);
+        backends.add_unproven(&[addr(2)], now);
         backends.sweep(now + REMOVED_GRACE);
         assert_eq!(backends.addrs_to_check(), [addr(1), addr(2)]);
 

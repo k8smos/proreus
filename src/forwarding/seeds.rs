@@ -28,13 +28,13 @@ pub async fn run(backends: &Backends, seeds: &[String], known: &[SocketAddr]) {
 /// backend list cannot cut off the node for good.
 pub async fn retry(backends: &Backends, seeds: &[String]) {
     loop {
-        backends.none_healthy().await;
+        backends.no_healthy_backend().await;
         if backends.any_healthy() {
             continue;
         }
         let addrs = resolve_all(seeds).await.into_iter().flatten().flatten();
         let addrs: Vec<_> = addrs.collect();
-        backends.add_seeds(&addrs, Instant::now());
+        backends.add_unproven(&addrs, Instant::now());
         time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
     }
 }

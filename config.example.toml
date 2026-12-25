@@ -41,5 +41,5 @@ tcp_user_timeout_ms = 30000
 # How long connections survive on a backend that is alive but not ready.
 not_ready_grace_ms = 15000
 # How long connections survive on a backend that left the backend list. They
-# survive longer until a healthy backend in the list has passed a check.
+# survive longer until a healthy backend in the list passes its checks.
 removed_grace_ms = 30000
