@@ -19,11 +19,10 @@ use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 
 use crate::config::Health;
-use crate::credentials::Credentials;
-use crate::pool::{Failure, Pool};
+use crate::forwarding::backends::{Backends, Failure};
+use crate::forwarding::credentials::Credentials;
+use crate::local_endpoint::SERVER_NAME;
 
-/// Always present in the API server certificates that kubeadm issues.
-pub const SERVER_NAME: &str = "kubernetes";
 const REQUEST: &[u8] =
     b"GET /readyz HTTP/1.1\r\nHost: kubernetes\r\nUser-Agent: proreus\r\nConnection: close\r\n\r\n";
 
@@ -31,7 +30,7 @@ const REQUEST: &[u8] =
 ///
 /// The TLS settings are only rebuilt when the credentials change, so that TLS
 /// sessions can be resumed between checks.
-pub async fn run(pool: Arc<Pool>, options: Health, mut credentials: Credentials) {
+pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Credentials) {
     let mut tls = connector(None).expect("no credentials to fail on");
     credentials.mark_changed();
     loop {
@@ -41,16 +40,21 @@ pub async fn run(pool: Arc<Pool>, options: Health, mut credentials: Credentials)
                 Err(error) => warn!("cannot use the credentials for health checks: {error}"),
             }
         }
-        check_all(&pool, &options, &tls).await;
-        let interval = if pool.any_healthy() {
-            options.interval_ms
-        } else {
-            options.all_unhealthy_interval_ms
-        };
+        check_all(&backends, &options, &tls).await;
+        let interval = interval_ms(&options, backends.any_healthy());
         tokio::select! {
             () = time::sleep(jitter(interval)) => {}
-            () = pool.backend_added() => {}
+            () = backends.backend_added() => {}
         }
+    }
+}
+
+/// Checks more often while no backend is healthy, to recover faster.
+fn interval_ms(options: &Health, any_healthy: bool) -> u64 {
+    if any_healthy {
+        options.interval_ms
+    } else {
+        options.all_unhealthy_interval_ms
     }
 }
 
@@ -59,57 +63,80 @@ fn jitter(interval_ms: u64) -> Duration {
     Duration::from_millis(interval_ms).mul_f64(0.8 + 0.4 * fastrand::f64())
 }
 
-async fn check_all(pool: &Pool, options: &Health, tls: &TlsConnector) {
+async fn check_all(backends: &Backends, options: &Health, tls: &TlsConnector) {
     match if_addrs::get_if_addrs() {
         Ok(interfaces) => {
-            pool.set_node_ips(&interfaces.iter().map(|i| i.ip()).collect::<HashSet<_>>());
+            backends.set_node_ips(&interfaces.iter().map(|i| i.ip()).collect::<HashSet<_>>());
         }
         Err(error) => warn!("cannot list this node's addresses: {error}"),
     }
 
     let limit = Duration::from_millis(options.timeout_ms);
     let mut checks = JoinSet::new();
-    for addr in pool.addrs_to_check() {
+    for addr in backends.addrs_to_check() {
         let tls = tls.clone();
         checks.spawn(async move { (addr, check(addr, &tls, limit).await) });
     }
     while let Some(Ok((addr, result))) = checks.join_next().await {
-        pool.record(addr, result, Instant::now());
+        backends.record(addr, result, Instant::now());
     }
-    pool.sweep(Instant::now());
+    backends.sweep(Instant::now());
+}
+
+/// What an API server did with a check.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// The HTTP status code.
+    Status(u16),
+    /// It completed the TLS handshake, but did not answer in time.
+    Late,
+    /// Refused, no TLS handshake in time, or the connection broke.
+    NoResponse,
+}
+
+/// A refused request (401 or 403) counts as healthy: the server did answer. A
+/// late one is alive, only slow: while etcd hangs, `/readyz` can take longer
+/// than the limit.
+fn judge(answer: Answer) -> Result<(), Failure> {
+    match answer {
+        Answer::Status(200 | 401 | 403) => Ok(()),
+        Answer::Status(_) | Answer::Late => Err(Failure::NotReady),
+        Answer::NoResponse => Err(Failure::NoResponse),
+    }
 }
 
 /// Checks one API server.
-///
-/// A refused request (401 or 403) counts as healthy: the server did answer. A
-/// server that completes the TLS handshake but does not answer in time is alive,
-/// only slow: while etcd hangs, `/readyz` can take longer than the limit.
 pub async fn check(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Result<(), Failure> {
+    let answer = ask(addr, tls, limit).await;
+    let result = judge(answer);
+    if let (Answer::Status(status), Err(_)) = (answer, result) {
+        debug!(backend = %addr, status, "health check failed");
+    }
+    result
+}
+
+async fn ask(addr: SocketAddr, tls: &TlsConnector, limit: Duration) -> Answer {
     let deadline = time::Instant::now() + limit;
     let mut stream = match time::timeout_at(deadline, connect(addr, tls)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            return Err(Failure::NoResponse);
+            return Answer::NoResponse;
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out while connecting");
-            return Err(Failure::NoResponse);
+            return Answer::NoResponse;
         }
     };
     match time::timeout_at(deadline, request(&mut stream)).await {
-        Ok(Ok(200 | 401 | 403)) => Ok(()),
-        Ok(Ok(status)) => {
-            debug!(backend = %addr, status, "health check failed");
-            Err(Failure::NotReady)
-        }
+        Ok(Ok(status)) => Answer::Status(status),
         Ok(Err(error)) => {
             debug!(backend = %addr, "health check failed: {error}");
-            Err(Failure::NoResponse)
+            Answer::NoResponse
         }
         Err(_) => {
             debug!(backend = %addr, "health check timed out after the TLS handshake");
-            Err(Failure::NotReady)
+            Answer::Late
         }
     }
 }
@@ -204,6 +231,21 @@ impl ServerCertVerifier for NoVerification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_not_ready_from_no_response() {
+        for (answer, expected) in [
+            (Answer::Status(200), Ok(())),
+            (Answer::Status(401), Ok(())),
+            (Answer::Status(403), Ok(())),
+            (Answer::Status(500), Err(Failure::NotReady)),
+            (Answer::Status(429), Err(Failure::NotReady)),
+            (Answer::Late, Err(Failure::NotReady)),
+            (Answer::NoResponse, Err(Failure::NoResponse)),
+        ] {
+            assert_eq!(judge(answer), expected, "{answer:?}");
+        }
+    }
 
     #[test]
     fn parses_the_status() {

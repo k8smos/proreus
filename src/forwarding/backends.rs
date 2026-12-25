@@ -31,9 +31,10 @@ pub struct Policy {
 }
 
 /// The backends and their state.
-pub struct Pool {
+pub struct Backends {
     policy: Policy,
-    backends: Mutex<Vec<Backend>>,
+    /// The backend list and the removed backends.
+    all: Mutex<Vec<Backend>>,
     changed: Notify,
     rejected: AtomicU64,
     list_received_at: AtomicU64,
@@ -71,13 +72,13 @@ enum Health {
 }
 
 /// A connection's claim on a backend, released on drop.
-pub struct Lease {
+pub struct Claim {
     addr: SocketAddr,
     connections: Arc<AtomicUsize>,
     cut: watch::Receiver<()>,
 }
 
-impl Lease {
+impl Claim {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
@@ -88,7 +89,7 @@ impl Lease {
     }
 }
 
-impl Drop for Lease {
+impl Drop for Claim {
     fn drop(&mut self) {
         self.connections.fetch_sub(1, Ordering::Relaxed);
     }
@@ -125,9 +126,9 @@ impl Backend {
         }
     }
 
-    fn lease(&self) -> Lease {
+    fn claim(&self) -> Claim {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        Lease {
+        Claim {
             addr: self.addr,
             connections: self.connections.clone(),
             cut: self.cut.subscribe(),
@@ -135,11 +136,11 @@ impl Backend {
     }
 }
 
-impl Pool {
+impl Backends {
     pub fn new(policy: Policy) -> Self {
         Self {
             policy,
-            backends: Mutex::default(),
+            all: Mutex::default(),
             changed: Notify::new(),
             rejected: AtomicU64::new(0),
             list_received_at: AtomicU64::new(0),
@@ -147,7 +148,7 @@ impl Pool {
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Backend>> {
-        self.backends
+        self.all
             .lock()
             .expect("nothing panics while holding the lock")
     }
@@ -262,7 +263,7 @@ impl Pool {
     /// Healthy backends come first, then the local one, then the one with the
     /// fewest connections. Ties are broken at random, so that nodes do not all
     /// pick the same backend. Unhealthy backends are a last resort (fail-open).
-    pub fn pick(&self, tried: &[SocketAddr]) -> Option<Lease> {
+    pub fn pick(&self, tried: &[SocketAddr]) -> Option<Claim> {
         let backends = self.lock();
         backends
             .iter()
@@ -271,7 +272,7 @@ impl Pool {
                 let connections = if b.local { 0 } else { b.connections() };
                 (!b.healthy(), !b.local, connections, fastrand::u32(..))
             })
-            .map(Backend::lease)
+            .map(Backend::claim)
     }
 
     /// Records one health check result.
@@ -380,81 +381,87 @@ mod tests {
         ([10, 0, 0, n], 6443).into()
     }
 
-    fn pool(n: u8) -> (Pool, Instant) {
-        let pool = Pool::new(Policy {
+    fn backends(n: u8) -> (Backends, Instant) {
+        let backends = Backends::new(Policy {
             failure_threshold: 3,
             success_threshold: 2,
             not_ready_grace: NOT_READY_GRACE,
             removed_grace: REMOVED_GRACE,
         });
         let now = Instant::now();
-        pool.update(&(1..=n).map(addr).collect::<Vec<_>>(), now);
-        (pool, now)
+        backends.update(&(1..=n).map(addr).collect::<Vec<_>>(), now);
+        (backends, now)
     }
 
-    fn fail(pool: &Pool, n: u8, failure: Failure, now: Instant) {
+    fn fail(backends: &Backends, n: u8, failure: Failure, now: Instant) {
         for _ in 0..3 {
-            pool.record(addr(n), Err(failure), now);
+            backends.record(addr(n), Err(failure), now);
         }
-        pool.sweep(now);
+        backends.sweep(now);
     }
 
-    fn recover(pool: &Pool, n: u8, now: Instant) {
+    fn recover(backends: &Backends, n: u8, now: Instant) {
         for _ in 0..2 {
-            pool.record(addr(n), Ok(()), now);
+            backends.record(addr(n), Ok(()), now);
         }
-        pool.sweep(now);
+        backends.sweep(now);
     }
 
-    fn lease_on(pool: &Pool, n: u8) -> Lease {
-        let others: Vec<_> = pool.addrs().into_iter().filter(|&a| a != addr(n)).collect();
-        pool.pick(&others).unwrap()
+    fn claim_on(backends: &Backends, n: u8) -> Claim {
+        let others: Vec<_> = backends
+            .addrs()
+            .into_iter()
+            .filter(|&a| a != addr(n))
+            .collect();
+        backends.pick(&others).unwrap()
     }
 
-    fn is_cut(lease: &Lease) -> bool {
-        lease.cut.has_changed().is_err()
+    fn is_cut(claim: &Claim) -> bool {
+        claim.cut.has_changed().is_err()
     }
 
     #[test]
     fn spreads_connections_evenly() {
-        let (pool, _) = pool(3);
-        let _leases: Vec<_> = (0..9).map(|_| pool.pick(&[]).unwrap()).collect();
-        assert_eq!([1, 2, 3].map(|n| pool.connections(addr(n))), [3, 3, 3]);
+        let (backends, _) = backends(3);
+        let _claims: Vec<_> = (0..9).map(|_| backends.pick(&[]).unwrap()).collect();
+        assert_eq!([1, 2, 3].map(|n| backends.connections(addr(n))), [3, 3, 3]);
     }
 
     #[test]
     fn breaks_ties_at_random() {
-        let (pool, _) = pool(3);
-        let picked: HashSet<_> = (0..200).map(|_| pool.pick(&[]).unwrap().addr()).collect();
+        let (backends, _) = backends(3);
+        let picked: HashSet<_> = (0..200)
+            .map(|_| backends.pick(&[]).unwrap().addr())
+            .collect();
         assert_eq!(picked.len(), 3);
     }
 
     #[test]
     fn releases_connections_on_drop() {
-        let (pool, _) = pool(1);
-        let lease = pool.pick(&[]).unwrap();
-        assert_eq!(pool.connections(addr(1)), 1);
-        drop(lease);
-        assert_eq!(pool.connections(addr(1)), 0);
+        let (backends, _) = backends(1);
+        let claim = backends.pick(&[]).unwrap();
+        assert_eq!(backends.connections(addr(1)), 1);
+        drop(claim);
+        assert_eq!(backends.connections(addr(1)), 0);
     }
 
     #[test]
     fn prefers_the_local_backend_while_healthy() {
-        let (pool, now) = pool(3);
-        pool.set_node_ips(&HashSet::from([addr(2).ip()]));
-        let _leases: Vec<_> = (0..5).map(|_| pool.pick(&[]).unwrap()).collect();
-        assert_eq!(pool.connections(addr(2)), 5);
+        let (backends, now) = backends(3);
+        backends.set_node_ips(&HashSet::from([addr(2).ip()]));
+        let _claims: Vec<_> = (0..5).map(|_| backends.pick(&[]).unwrap()).collect();
+        assert_eq!(backends.connections(addr(2)), 5);
 
-        fail(&pool, 2, NoResponse, now);
-        assert_ne!(pool.pick(&[]).unwrap().addr(), addr(2));
+        fail(&backends, 2, NoResponse, now);
+        assert_ne!(backends.pick(&[]).unwrap().addr(), addr(2));
 
-        recover(&pool, 2, now);
-        assert_eq!(pool.pick(&[]).unwrap().addr(), addr(2));
+        recover(&backends, 2, now);
+        assert_eq!(backends.pick(&[]).unwrap().addr(), addr(2));
     }
 
     #[test]
     fn needs_consecutive_failures_and_successes() {
-        let (pool, now) = pool(1);
+        let (backends, now) = backends(1);
         for result in [
             Err(NotReady),
             Err(NotReady),
@@ -462,106 +469,106 @@ mod tests {
             Err(NotReady),
             Err(NotReady),
         ] {
-            pool.record(addr(1), result, now);
+            backends.record(addr(1), result, now);
         }
-        assert!(pool.any_healthy());
-        pool.record(addr(1), Err(NotReady), now);
-        assert!(!pool.any_healthy());
+        assert!(backends.any_healthy());
+        backends.record(addr(1), Err(NotReady), now);
+        assert!(!backends.any_healthy());
 
         for result in [Ok(()), Err(NotReady), Ok(())] {
-            pool.record(addr(1), result, now);
+            backends.record(addr(1), result, now);
         }
-        assert!(!pool.any_healthy());
-        pool.record(addr(1), Ok(()), now);
-        assert!(pool.any_healthy());
+        assert!(!backends.any_healthy());
+        backends.record(addr(1), Ok(()), now);
+        assert!(backends.any_healthy());
     }
 
     #[test]
     fn cuts_at_once_without_a_response() {
-        let (pool, now) = pool(2);
-        let (dead, alive) = (lease_on(&pool, 1), lease_on(&pool, 2));
-        fail(&pool, 1, NoResponse, now);
+        let (backends, now) = backends(2);
+        let (dead, alive) = (claim_on(&backends, 1), claim_on(&backends, 2));
+        fail(&backends, 1, NoResponse, now);
         assert!(is_cut(&dead));
         assert!(!is_cut(&alive));
     }
 
     #[test]
     fn cuts_after_the_grace_period_when_not_ready() {
-        let (pool, now) = pool(2);
-        let lease = lease_on(&pool, 1);
-        fail(&pool, 1, NotReady, now);
-        assert_eq!(pool.pick(&[]).unwrap().addr(), addr(2));
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        fail(&backends, 1, NotReady, now);
+        assert_eq!(backends.pick(&[]).unwrap().addr(), addr(2));
 
-        pool.sweep(now + NOT_READY_GRACE - Duration::from_secs(1));
-        assert!(!is_cut(&lease));
-        pool.sweep(now + NOT_READY_GRACE);
-        assert!(is_cut(&lease));
+        backends.sweep(now + NOT_READY_GRACE - Duration::from_secs(1));
+        assert!(!is_cut(&claim));
+        backends.sweep(now + NOT_READY_GRACE);
+        assert!(is_cut(&claim));
     }
 
     #[test]
     fn cuts_when_a_not_ready_backend_stops_responding() {
-        let (pool, now) = pool(2);
-        let lease = lease_on(&pool, 1);
-        fail(&pool, 1, NotReady, now);
-        assert!(!is_cut(&lease));
-        pool.record(addr(1), Err(NoResponse), now);
-        pool.sweep(now);
-        assert!(is_cut(&lease));
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        fail(&backends, 1, NotReady, now);
+        assert!(!is_cut(&claim));
+        backends.record(addr(1), Err(NoResponse), now);
+        backends.sweep(now);
+        assert!(is_cut(&claim));
     }
 
     #[test]
     fn keeps_connections_on_a_recovering_backend() {
-        let (pool, now) = pool(2);
-        let lease = lease_on(&pool, 1);
-        fail(&pool, 1, NotReady, now);
-        pool.record(addr(1), Ok(()), now + NOT_READY_GRACE);
-        pool.sweep(now + NOT_READY_GRACE);
-        assert!(!is_cut(&lease));
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        fail(&backends, 1, NotReady, now);
+        backends.record(addr(1), Ok(()), now + NOT_READY_GRACE);
+        backends.sweep(now + NOT_READY_GRACE);
+        assert!(!is_cut(&claim));
     }
 
     #[test]
     fn fails_open_until_another_backend_recovers() {
-        let (pool, now) = pool(2);
-        fail(&pool, 2, NoResponse, now);
-        let lease = lease_on(&pool, 1);
-        fail(&pool, 1, NoResponse, now);
-        pool.sweep(now + NOT_READY_GRACE * 2);
-        assert!(!is_cut(&lease));
-        assert!(pool.pick(&[]).is_some());
+        let (backends, now) = backends(2);
+        fail(&backends, 2, NoResponse, now);
+        let claim = claim_on(&backends, 1);
+        fail(&backends, 1, NoResponse, now);
+        backends.sweep(now + NOT_READY_GRACE * 2);
+        assert!(!is_cut(&claim));
+        assert!(backends.pick(&[]).is_some());
 
-        recover(&pool, 2, now);
-        assert!(is_cut(&lease));
+        recover(&backends, 2, now);
+        assert!(is_cut(&claim));
     }
 
     #[test]
     fn removed_backend_keeps_connections_for_the_grace_period() {
-        let (pool, now) = pool(2);
-        let lease = lease_on(&pool, 1);
-        pool.update(&[addr(2)], now);
-        assert_eq!(pool.addrs(), [addr(2)]);
-        assert_eq!(pool.pick(&[]).unwrap().addr(), addr(2));
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        backends.update(&[addr(2)], now);
+        assert_eq!(backends.addrs(), [addr(2)]);
+        assert_eq!(backends.pick(&[]).unwrap().addr(), addr(2));
 
-        pool.sweep(now);
-        assert!(!is_cut(&lease));
-        pool.sweep(now + REMOVED_GRACE);
-        assert!(is_cut(&lease));
+        backends.sweep(now);
+        assert!(!is_cut(&claim));
+        backends.sweep(now + REMOVED_GRACE);
+        assert!(is_cut(&claim));
     }
 
     #[test]
     fn returning_backend_keeps_its_connections() {
-        let (pool, now) = pool(2);
-        let lease = lease_on(&pool, 1);
-        pool.update(&[addr(2)], now);
-        pool.update(&[addr(1), addr(2)], now);
-        pool.sweep(now + REMOVED_GRACE);
-        assert!(!is_cut(&lease));
-        assert_eq!(pool.connections(addr(1)), 1);
+        let (backends, now) = backends(2);
+        let claim = claim_on(&backends, 1);
+        backends.update(&[addr(2)], now);
+        backends.update(&[addr(1), addr(2)], now);
+        backends.sweep(now + REMOVED_GRACE);
+        assert!(!is_cut(&claim));
+        assert_eq!(backends.connections(addr(1)), 1);
     }
 
     #[test]
     fn ignores_an_empty_list() {
-        let (pool, now) = pool(2);
-        pool.update(&[], now);
-        assert_eq!(pool.addrs().len(), 2);
+        let (backends, now) = backends(2);
+        backends.update(&[], now);
+        assert_eq!(backends.addrs().len(), 2);
     }
 }

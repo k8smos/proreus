@@ -16,9 +16,9 @@ use kube::{Api, Client};
 use serde_json::json;
 use tokio::time;
 
-use crate::config::Config;
-use crate::kubeconfig::{self, Endpoint};
-use crate::{cluster, component, install};
+use crate::config::{CONFIG, Config};
+use crate::takeover::kubeconfig::{self, Address};
+use crate::takeover::{cluster, node_client};
 
 /// The annotation of a node that has proreus. Its value is the local endpoint.
 pub const NODE_MARK: &str = "proreus/listen";
@@ -107,8 +107,8 @@ pub async fn disable() -> Result<()> {
 /// Where kube-proxy is configured to connect, as far as this node can tell.
 ///
 /// kubelet may only read the ConfigMap while a kube-proxy Pod runs on its node.
-pub async fn endpoint(kubelet: &Path, endpoint: &Endpoint) -> Result<Option<Endpoint>> {
-    let client = cluster::client(kubelet, endpoint).await?;
+pub async fn address(kubelet: &Path, address: &Address) -> Result<Option<Address>> {
+    let client = cluster::client(kubelet, address).await?;
     match Api::<ConfigMap>::namespaced(client, NAMESPACE)
         .get(NAME)
         .await
@@ -126,7 +126,7 @@ async fn connect() -> Result<(Client, SocketAddr)> {
         "{} does not exist: run this on a CP node",
         admin.display()
     );
-    let config = Config::load(Path::new(install::CONFIG)).context("run `proreus install` first")?;
+    let config = Config::load(Path::new(CONFIG)).context("run `proreus install` first")?;
     let local = cluster::local_endpoint(config.listen);
     cluster::user_name(admin, &local)
         .await
@@ -139,17 +139,16 @@ async fn get_map(maps: &Api<ConfigMap>) -> Result<ConfigMap> {
     map.context("this cluster has no kube-proxy that kubeadm installed")
 }
 
-fn read(map: &ConfigMap) -> Result<Endpoint> {
+fn read(map: &ConfigMap) -> Result<Address> {
     let text = map.data.as_ref().and_then(|data| data.get(KUBECONFIG));
-    kubeconfig::endpoint(text.context("it has no kubeconfig")?)
-        .context("in the kube-proxy ConfigMap")
+    kubeconfig::parse(text.context("it has no kubeconfig")?).context("in the kube-proxy ConfigMap")
 }
 
 /// Fails if something else changed the ConfigMap since it was read.
-async fn write(maps: &Api<ConfigMap>, map: &mut ConfigMap, endpoint: &Endpoint) -> Result<()> {
+async fn write(maps: &Api<ConfigMap>, map: &mut ConfigMap, address: &Address) -> Result<()> {
     let data: &mut BTreeMap<_, _> = map.data.get_or_insert_default();
     let text = data.get(KUBECONFIG).context("it has no kubeconfig")?;
-    let text = kubeconfig::with_endpoint(text, endpoint).context("in the kube-proxy ConfigMap")?;
+    let text = kubeconfig::with_address(text, address).context("in the kube-proxy ConfigMap")?;
     data.insert(KUBECONFIG.into(), text);
     maps.replace(NAME, &PostParams::default(), map)
         .await
@@ -195,15 +194,15 @@ async fn started_with(client: &Client) -> Result<Option<String>> {
     Ok(annotations.and_then(|mut annotations| annotations.remove(SERVER)))
 }
 
-/// Restarts kube-proxy node by node, unless it already runs with `endpoint`.
-async fn restart(client: &Client, endpoint: &Endpoint) -> Result<()> {
+/// Restarts kube-proxy node by node, unless it already runs with `address`.
+async fn restart(client: &Client, address: &Address) -> Result<()> {
     println!(
         "Restarting kube-proxy on all nodes to use {} ...",
-        endpoint.server
+        address.server
     );
     let sets = Api::<DaemonSet>::namespaced(client.clone(), NAMESPACE);
     let patch =
-        json!({"spec": {"template": {"metadata": {"annotations": {SERVER: endpoint.server}}}}});
+        json!({"spec": {"template": {"metadata": {"annotations": {SERVER: address.server}}}}});
     sets.patch(NAME, &PatchParams::default(), &Patch::Merge(patch))
         .await
         .context("restarting kube-proxy")?;
@@ -239,7 +238,7 @@ fn outdated(set: &DaemonSet) -> Option<i32> {
 async fn wait_for_this_node(listen: SocketAddr, expected: bool) -> Result<()> {
     let deadline = Instant::now() + CONNECT_LIMIT;
     while Instant::now() < deadline {
-        let clients = component::other_clients(listen)?;
+        let clients = node_client::other_clients(listen)?;
         if clients.iter().any(|client| client == NAME) == expected {
             return Ok(());
         }

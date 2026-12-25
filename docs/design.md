@@ -46,6 +46,7 @@ It does not include:
 - Forwarding: L4 passthrough, see [ADR-0001](./adr/0001-l4-passthrough.md)
 - Technology: Rust, `tokio` and `kube-rs`, see [ADR-0003](./adr/0003-tokio-over-pingora.md)
 - Listens on `127.0.0.1:6543`. This can be changed, but must be the same on all nodes of a cluster, because kube-proxy and Cilium share one configuration.
+- Forwarding and the takeover are separate: forwarding never changes a node or the cluster, all such changes come from a command. [CONTRIBUTING.md](../CONTRIBUTING.md#design-and-tests) describes how the code follows this.
 - The core does not depend on systemd: logs go to stdout, and the configuration comes from a file or arguments.
 
 ## Backend list

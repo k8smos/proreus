@@ -7,29 +7,27 @@ use anyhow::{Context, Result, ensure};
 use tokio::{net, time};
 use tracing::warn;
 
-use crate::pool::Pool;
+use crate::forwarding::backends::Backends;
 
 const DEFAULT_PORT: u16 = 6443;
 const REFRESH: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 
 /// Resolves the seeds periodically and adds them to the `known` backends.
-///
-/// A failed lookup says nothing about the backends found earlier, so they stay.
-pub async fn run(pool: &Pool, seeds: &[String], known: &[SocketAddr]) {
-    pool.update(known, Instant::now());
+pub async fn run(backends: &Backends, seeds: &[String], known: &[SocketAddr]) {
+    backends.update(known, Instant::now());
     loop {
-        let mut addrs = known.to_vec();
+        let mut lookups = Vec::new();
         for seed in seeds {
-            match resolve(seed).await {
-                Ok(resolved) => addrs.extend(resolved),
-                Err(error) => {
-                    warn!(seed, "cannot use seed: {error:#}");
-                    addrs.extend(pool.addrs());
-                }
-            }
+            let resolved = resolve(seed).await;
+            lookups.push(
+                resolved
+                    .inspect_err(|error| warn!(seed, "cannot use seed: {error:#}"))
+                    .ok(),
+            );
         }
-        pool.update(&addrs, Instant::now());
+        let addrs = combine(known, lookups, &backends.addrs());
+        backends.update(&addrs, Instant::now());
         time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
     }
 }
@@ -59,9 +57,37 @@ fn has_port(seed: &str) -> bool {
         .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
 }
 
+/// The backends to use: the `known` ones and what the lookups found.
+///
+/// A failed lookup, `None`, says nothing about the backends found earlier, so
+/// the `current` ones stay.
+fn combine(
+    known: &[SocketAddr],
+    lookups: Vec<Option<Vec<SocketAddr>>>,
+    current: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut addrs = known.to_vec();
+    for lookup in lookups {
+        addrs.extend(lookup.unwrap_or_else(|| current.to_vec()));
+    }
+    addrs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_current_backends_only_after_a_failed_lookup() {
+        let [known, found, current] =
+            ["10.0.0.1:6443", "10.0.0.2:6443", "10.0.0.3:6443"].map(|a| a.parse().unwrap());
+        let combine = |lookups| combine(&[known], lookups, &[current]);
+        assert_eq!(combine(vec![Some(vec![found])]), [known, found]);
+        assert_eq!(
+            combine(vec![Some(vec![found]), None]),
+            [known, found, current]
+        );
+    }
 
     #[tokio::test]
     async fn resolves_addresses() {
