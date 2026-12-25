@@ -19,16 +19,16 @@ use crate::takeover::Checker;
 /// Runs the whole proxy: forwarding, checking the takeover, and metrics. Only
 /// returns if one of them stops.
 ///
-/// The address of `listener` is used instead of `config.listen`. The takeover of
-/// the kubeconfigs in `kubeconfigs` is checked at once, and then every `check_interval`.
+/// The address of `listener` is used instead of `config.listen`. The
+/// kubeconfigs in `kubeconfig_dir` are checked at once, and then every `check_interval`.
 pub async fn run(
     listener: TcpListener,
     config: Config,
-    kubeconfigs: &Path,
+    kubeconfig_dir: &Path,
     check_interval: Duration,
 ) -> io::Result<()> {
     let backends = forwarding::new_backends(&config);
-    let (checker, takeover_states) = Checker::new(kubeconfigs, listener.local_addr()?);
+    let (checker, takeover_states) = Checker::new(kubeconfig_dir, listener.local_addr()?);
     let metrics_listen = config.metrics_listen;
     let metrics = async {
         let render = || {

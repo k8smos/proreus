@@ -23,21 +23,26 @@ pub type TakeoverStates = BTreeMap<NodeClient, TakeoverState>;
 
 /// Follows whether the kubeconfigs of the node clients point at the local endpoint.
 pub struct Checker {
-    kubeconfigs: PathBuf,
+    kubeconfig_dir: PathBuf,
     listen: SocketAddr,
-    /// When each kubeconfig was modified that was read successfully.
-    modified: BTreeMap<NodeClient, SystemTime>,
+    /// The modification time of each kubeconfig at the last successful read.
+    last_modified: BTreeMap<NodeClient, SystemTime>,
+    /// Kept while a kubeconfig is missing, unlike `states`.
+    last_reported: BTreeMap<NodeClient, TakeoverState>,
     states: watch::Sender<TakeoverStates>,
 }
 
 impl Checker {
-    /// `kubeconfigs` is the directory that contains them.
-    pub fn new(kubeconfigs: &Path, listen: SocketAddr) -> (Self, watch::Receiver<TakeoverStates>) {
+    pub fn new(
+        kubeconfig_dir: &Path,
+        listen: SocketAddr,
+    ) -> (Self, watch::Receiver<TakeoverStates>) {
         let (states, receiver) = watch::channel(TakeoverStates::new());
         let checker = Self {
-            kubeconfigs: kubeconfigs.into(),
+            kubeconfig_dir: kubeconfig_dir.into(),
             listen,
-            modified: BTreeMap::new(),
+            last_modified: BTreeMap::new(),
+            last_reported: BTreeMap::new(),
             states,
         };
         (checker, receiver)
@@ -55,42 +60,39 @@ impl Checker {
 
     /// Skips a file that does not exist, as on a node that has not joined yet.
     fn check(&mut self, node_client: NodeClient) {
-        let path = self.kubeconfigs.join(node_client.file_name());
+        let path = self.kubeconfig_dir.join(node_client.file_name());
         let modified = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
-        if matches!(&modified, Err(error) if error.kind() == ErrorKind::NotFound) {
-            self.modified.remove(&node_client);
-            self.states.send_modify(|states| {
-                states.remove(&node_client);
-            });
-            return;
-        }
-        let last_modified = self.modified.get(&node_client);
-        if last_modified.is_some() && last_modified == modified.as_ref().ok() {
-            return;
-        }
-
-        let address = modified.map_err(Into::into).and_then(|modified| {
-            let address = kubeconfig::read(&path)?;
-            Ok((modified, address))
-        });
-        let address = match address {
-            Ok((modified, address)) => {
-                self.modified.insert(node_client, modified);
-                Ok(address)
+        let address = match modified {
+            Ok(modified) if self.last_modified.get(&node_client) == Some(&modified) => return,
+            Ok(modified) => {
+                let address = kubeconfig::read(&path);
+                if address.is_ok() {
+                    self.last_modified.insert(node_client, modified);
+                } else {
+                    self.last_modified.remove(&node_client);
+                }
+                address
             }
             Err(error) => {
-                self.modified.remove(&node_client);
-                Err(error)
+                self.last_modified.remove(&node_client);
+                if error.kind() == ErrorKind::NotFound {
+                    self.states.send_modify(|states| {
+                        states.remove(&node_client);
+                    });
+                    return;
+                }
+                Err(error.into())
             }
         };
         self.report(node_client, &path, &address);
     }
 
-    fn report(&self, node_client: NodeClient, path: &Path, address: &Result<Address>) {
+    fn report(&mut self, node_client: NodeClient, path: &Path, address: &Result<Address>) {
         let state = policy::takeover_state(address.as_ref().ok(), self.listen);
-        let mut previous = None;
-        self.states
-            .send_modify(|states| previous = states.insert(node_client, state));
+        self.states.send_modify(|states| {
+            states.insert(node_client, state);
+        });
+        let previous = self.last_reported.insert(node_client, state);
         if !policy::is_news(previous, state) {
             return;
         }

@@ -10,4 +10,4 @@ mod policy;
 
 pub use check::{CHECK_INTERVAL, Checker, render_metrics};
 pub use install::{install, uninstall};
-pub use node_client::KUBECONFIGS;
+pub use node_client::KUBECONFIG_DIR;

@@ -75,9 +75,9 @@ async fn run(path: &str) -> Result<()> {
 
     let mut terminate = unix::signal(SignalKind::terminate())?;
     let mut interrupt = unix::signal(SignalKind::interrupt())?;
-    let kubeconfigs = Path::new(takeover::KUBECONFIGS);
+    let kubeconfig_dir = Path::new(takeover::KUBECONFIG_DIR);
     tokio::select! {
-        result = proreus::run(listener, config, kubeconfigs, takeover::CHECK_INTERVAL) => result?,
+        result = proreus::run(listener, config, kubeconfig_dir, takeover::CHECK_INTERVAL) => result?,
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

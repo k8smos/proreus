@@ -134,7 +134,7 @@ Joining again or a new kubelet bootstrap can undo the takeover at any time. So P
 - Only the file is checked, not the running process: a node client may not have read a changed file yet.
 - The interval is not a setting, because no other value would help more.
 
-The first `install` on a node also logs these warnings, because the service starts before the takeover. The next check, up to 5 minutes later, reports that the takeover is in place.
+An `install` that changes these files also logs the warnings, because the service starts before the takeover. The next check, up to 5 minutes later, reports that the takeover is in place.
 
 ## Joining
 

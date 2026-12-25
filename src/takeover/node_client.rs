@@ -16,7 +16,7 @@ use crate::takeover::policy::OpenConnections;
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
 
 /// Where kubeadm writes the kubeconfigs of node clients.
-pub const KUBECONFIGS: &str = "/etc/kubernetes";
+pub const KUBECONFIG_DIR: &str = "/etc/kubernetes";
 
 /// A process that reaches the API server through its own kubeconfig.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,7 +39,7 @@ impl NodeClient {
     }
 
     pub fn kubeconfig(self) -> PathBuf {
-        Path::new(KUBECONFIGS).join(self.file_name())
+        Path::new(KUBECONFIG_DIR).join(self.file_name())
     }
 
     pub fn file_name(self) -> &'static str {

@@ -467,9 +467,9 @@ removed_grace_ms = {}
             removed_grace.as_millis(),
         );
         let config = Config::parse(&config).unwrap();
-        let kubeconfigs = cluster.path("kubernetes");
+        let kubeconfig_dir = cluster.path("kubernetes");
         tokio::spawn(async move {
-            proreus::run(listener, config, &kubeconfigs, Duration::from_secs(300)).await
+            proreus::run(listener, config, &kubeconfig_dir, Duration::from_secs(300)).await
         });
 
         let (mut loader, credentials) = Loader::new(kubeconfig);

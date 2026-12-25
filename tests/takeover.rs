@@ -3,20 +3,20 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs::File;
-use std::io::{Read, Seek};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use proreus::config::Config;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use tracing::subscriber::{self, DefaultGuard};
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const SEVERAL_CHECKS: Duration = Duration::from_millis(200);
+/// Longer than the proxy waits before it tries again to serve metrics.
+const LIMIT: Duration = Duration::from_secs(15);
 const ORIGINAL: &str = "https://api.example.com:6443";
 
 /// A node with a proxy that runs as a whole, but without a cluster.
@@ -95,6 +95,8 @@ saved_list = '{}'
 
     /// The level and message of each line about a node client.
     fn log(&self) -> Vec<String> {
+        use std::io::{Read, Seek};
+
         let mut log = self.log.try_clone().unwrap();
         let mut text = String::new();
         log.rewind().unwrap();
@@ -112,6 +114,8 @@ saved_list = '{}'
     /// The value of the metric for each node client, such as `kubelet 1`.
     /// Empty while the proxy does not serve metrics yet.
     async fn takeover_metrics(&self) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let Ok(mut client) = TcpStream::connect(self.metrics).await else {
             return Vec::new();
         };
@@ -133,7 +137,7 @@ saved_list = '{}'
                 time::sleep(Duration::from_millis(5)).await;
             }
         };
-        if time::timeout(Duration::from_secs(5), shown).await.is_err() {
+        if time::timeout(LIMIT, shown).await.is_err() {
             assert_eq!(self.takeover_metrics().await, expected);
         }
     }
@@ -144,7 +148,7 @@ saved_list = '{}'
                 time::sleep(Duration::from_millis(5)).await;
             }
         };
-        if time::timeout(Duration::from_secs(5), logged).await.is_err() {
+        if time::timeout(LIMIT, logged).await.is_err() {
             assert_eq!(self.log(), expected);
         }
     }
@@ -183,6 +187,25 @@ async fn shows_the_takeover_of_each_node_client_as_a_metric() {
 
     std::fs::remove_file(node.path("kubelet.conf")).unwrap();
     node.wait_for_takeover_metrics(&["kube-scheduler 1"]).await;
+}
+
+#[tokio::test]
+async fn remembers_what_it_logged_while_a_kubeconfig_is_missing() {
+    let node = Node::start(&[("kubelet.conf", ORIGINAL)]).await;
+    let bypasses = "WARN kubelet bypasses proreus: it uses https://api.example.com:6443";
+    node.wait_for_takeover_metrics(&["kubelet 0"]).await;
+
+    for (server, shown) in [
+        (ORIGINAL, "kubelet 0"),
+        (node.local().as_str(), "kubelet 1"),
+    ] {
+        std::fs::remove_file(node.path("kubelet.conf")).unwrap();
+        node.wait_for_takeover_metrics(&[]).await;
+        node.write("kubelet.conf", server);
+        node.wait_for_takeover_metrics(&[shown]).await;
+    }
+    node.wait_for_log(&[bypasses, "INFO kubelet uses proreus"])
+        .await;
 }
 
 #[tokio::test]
