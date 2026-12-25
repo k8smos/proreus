@@ -85,7 +85,7 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - At startup, all backends count as healthy, without waiting for the first check.
 - Checks use the credentials if there are any, and are anonymous otherwise. A 401 or 403 answer counts as healthy.
 - While no backend is healthy, the interval drops to 1 second (also with jitter), to recover faster.
-- While etcd hangs, `/readyz` takes [2](results.md#in-the-lab) to [4 seconds](results.md#in-kind) to answer. The timeout is therefore longer than the 2 seconds that the API server itself waits for etcd, and a check that times out after the TLS handshake counts as "not ready", not as "no response": the API server is alive, only slow.
+- While etcd hangs, `/readyz` takes [2](results.md#in-the-lab) to [4 seconds](results.md#in-kind) to answer. A check that times out after the TLS handshake therefore counts as "not ready", not as "no response": the API server is alive, only slow.
 - A failure is detected after 10 to 25 seconds, depending on whether the checks are refused or time out. With 1,000 nodes, each backend receives about 200 checks per second, so large clusters should use a longer interval.
 - The EndpointSlice alone is not enough: after an API server dies, it is only removed when its lease expires, 15 seconds by default.
 
