@@ -17,18 +17,18 @@ const STABLE: Duration = Duration::from_secs(10);
 
 /// A process that reaches the API server through its own kubeconfig.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Component {
+pub enum NodeClient {
     Kubelet,
     Scheduler,
     ControllerManager,
 }
 
-impl Component {
-    /// The components on this node, in the order to take them over.
+impl NodeClient {
+    /// The node clients on this node, in the order to take them over.
     pub fn on_this_node() -> Vec<Self> {
         [Self::Kubelet, Self::Scheduler, Self::ControllerManager]
             .into_iter()
-            .filter(|component| component.kubeconfig().exists())
+            .filter(|node_client| node_client.kubeconfig().exists())
             .collect()
     }
 
@@ -56,14 +56,14 @@ impl Component {
         !self.pids().is_empty()
     }
 
-    /// Whether the component is connected to `server` right now.
+    /// Whether the node client is connected to `server` right now.
     pub fn is_connected(self, server: SocketAddr) -> Result<bool> {
         let connected = established(&fs::read_to_string("/proc/self/net/tcp")?, &[server]);
         let mut open = self.pids().into_iter().flat_map(sockets);
         Ok(open.any(|inode| connected.contains(&inode)))
     }
 
-    /// Restarts the component and waits until it holds a connection to one of `servers`.
+    /// Restarts the node client and waits until it holds a connection to one of `servers`.
     pub async fn restart(self, servers: &[SocketAddr]) -> Result<()> {
         let old = self.pids();
         if self == Self::Kubelet {
@@ -111,13 +111,13 @@ impl Component {
             .into_iter()
             .filter(|pid| {
                 fs::read(format!("/proc/{pid}/cmdline"))
-                    .is_ok_and(|cmdline| is_component(&cmdline, self.process(), &argument))
+                    .is_ok_and(|cmdline| is_node_client(&cmdline, self.process(), &argument))
             })
             .collect()
     }
 }
 
-fn is_component(cmdline: &[u8], process: &str, argument: &str) -> bool {
+fn is_node_client(cmdline: &[u8], process: &str, argument: &str) -> bool {
     let mut arguments = cmdline.split(|&byte| byte == 0).skip(1);
     program(cmdline) == process.as_bytes() && arguments.any(|other| other == argument.as_bytes())
 }
@@ -175,9 +175,9 @@ pub fn other_clients(server: SocketAddr) -> Result<Vec<String>> {
     }
     let own = [
         "proreus",
-        Component::Kubelet.process(),
-        Component::Scheduler.process(),
-        Component::ControllerManager.process(),
+        NodeClient::Kubelet.process(),
+        NodeClient::Scheduler.process(),
+        NodeClient::ControllerManager.process(),
     ];
     Ok(names
         .into_iter()
@@ -228,11 +228,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_a_component() {
+    fn recognizes_a_node_client() {
         let argument = "--kubeconfig=/etc/kubernetes/scheduler.conf";
         let matches = |cmdline: &str| {
             let cmdline = cmdline.replace(' ', "\0") + "\0";
-            is_component(cmdline.as_bytes(), "kube-scheduler", argument)
+            is_node_client(cmdline.as_bytes(), "kube-scheduler", argument)
         };
         assert!(matches(&format!(
             "kube-scheduler --leader-elect=true {argument}"

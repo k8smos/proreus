@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::{net, time};
 use tracing::warn;
 
-use crate::pool::Pool;
+use crate::forwarding::backends::Backends;
 
 const DEFAULT_PORT: u16 = 6443;
 const REFRESH: Duration = Duration::from_secs(30);
@@ -16,8 +16,8 @@ const RETRY: Duration = Duration::from_secs(1);
 /// Resolves the seeds periodically and adds them to the `known` backends.
 ///
 /// A failed lookup says nothing about the backends found earlier, so they stay.
-pub async fn run(pool: &Pool, seeds: &[String], known: &[SocketAddr]) {
-    pool.update(known, Instant::now());
+pub async fn run(backends: &Backends, seeds: &[String], known: &[SocketAddr]) {
+    backends.update(known, Instant::now());
     loop {
         let mut addrs = known.to_vec();
         for seed in seeds {
@@ -25,11 +25,11 @@ pub async fn run(pool: &Pool, seeds: &[String], known: &[SocketAddr]) {
                 Ok(resolved) => addrs.extend(resolved),
                 Err(error) => {
                     warn!(seed, "cannot use seed: {error:#}");
-                    addrs.extend(pool.addrs());
+                    addrs.extend(backends.addrs());
                 }
             }
         }
-        pool.update(&addrs, Instant::now());
+        backends.update(&addrs, Instant::now());
         time::sleep(if addrs.is_empty() { RETRY } else { REFRESH }).await;
     }
 }

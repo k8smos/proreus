@@ -7,6 +7,9 @@ use serde::Deserialize;
 
 use crate::logging::LogFormat;
 
+/// Where the service and all commands expect the configuration file.
+pub const CONFIG: &str = "/etc/proreus/config.toml";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {

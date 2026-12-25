@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proreus::config::Connection;
-use proreus::pool::{Failure, Policy, Pool};
-use proreus::proxy;
+use proreus::forwarding::backends::{Backends, Failure, Policy};
+use proreus::forwarding::proxy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
@@ -42,23 +42,27 @@ async fn unused_addr() -> SocketAddr {
     listen().await.1
 }
 
-async fn start_proxy(backends: &[SocketAddr]) -> (SocketAddr, Arc<Pool>) {
-    let pool = Arc::new(Pool::new(Policy {
+async fn start_proxy(addrs: &[SocketAddr]) -> (SocketAddr, Arc<Backends>) {
+    let backends = Arc::new(Backends::new(Policy {
         failure_threshold: 1,
         success_threshold: 1,
         not_ready_grace: Duration::from_secs(30),
         removed_grace: Duration::from_secs(30),
     }));
-    pool.update(backends, Instant::now());
+    backends.update(addrs, Instant::now());
     let (listener, addr) = listen().await;
-    tokio::spawn(proxy::serve(listener, pool.clone(), Connection::default()));
-    (addr, pool)
+    tokio::spawn(proxy::serve(
+        listener,
+        backends.clone(),
+        Connection::default(),
+    ));
+    (addr, backends)
 }
 
 #[tokio::test]
 async fn forwards_data_and_half_close() {
     let backend = echo_backend(7).await;
-    let (proxy, pool) = start_proxy(&[backend]).await;
+    let (proxy, backends) = start_proxy(&[backend]).await;
     let mut client = TcpStream::connect(proxy).await.unwrap();
 
     let data: Vec<u8> = (0..1_000_000u32).map(|i| i as u8).collect();
@@ -74,7 +78,7 @@ async fn forwards_data_and_half_close() {
     assert_eq!(received[0], 7);
     assert!(received[1..] == data);
     time::timeout(LIMIT, async {
-        while pool.connections(backend) > 0 {
+        while backends.connections(backend) > 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -85,7 +89,7 @@ async fn forwards_data_and_half_close() {
 #[tokio::test]
 async fn tries_the_next_backend() {
     let (dead, alive) = (unused_addr().await, echo_backend(2).await);
-    let (proxy, _pool) = start_proxy(&[dead, alive]).await;
+    let (proxy, _backends) = start_proxy(&[dead, alive]).await;
     for _ in 0..10 {
         let mut client = TcpStream::connect(proxy).await.unwrap();
         assert_eq!(client.read_u8().await.unwrap(), 2);
@@ -95,13 +99,13 @@ async fn tries_the_next_backend() {
 #[tokio::test]
 async fn cuts_connections_of_a_dead_backend() {
     let (first, second) = (echo_backend(1).await, echo_backend(2).await);
-    let (proxy, pool) = start_proxy(&[first]).await;
+    let (proxy, backends) = start_proxy(&[first]).await;
     let mut client = TcpStream::connect(proxy).await.unwrap();
     assert_eq!(client.read_u8().await.unwrap(), 1);
 
-    pool.update(&[first, second], Instant::now());
-    pool.record(first, Err(Failure::NoResponse), Instant::now());
-    pool.sweep(Instant::now());
+    backends.update(&[first, second], Instant::now());
+    backends.record(first, Err(Failure::NoResponse), Instant::now());
+    backends.sweep(Instant::now());
     let closed = time::timeout(LIMIT, client.read_u8()).await.unwrap();
     assert_eq!(closed.unwrap_err().kind(), ErrorKind::UnexpectedEof);
 

@@ -9,12 +9,12 @@ use serde::Deserialize;
 
 /// Where a kubeconfig points.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Endpoint {
+pub struct Address {
     pub server: String,
     pub tls_server_name: Option<String>,
 }
 
-impl Endpoint {
+impl Address {
     /// The server as `host:port`.
     pub fn host_and_port(&self) -> Result<String> {
         let rest = self
@@ -48,18 +48,18 @@ impl Endpoint {
     }
 }
 
-pub fn read(path: &Path) -> Result<Endpoint> {
+pub fn read(path: &Path) -> Result<Address> {
     let text = std::fs::read_to_string(path);
     text.map_err(Into::into)
-        .and_then(|text| endpoint(&text))
+        .and_then(|text| parse(&text))
         .with_context(|| format!("reading {}", path.display()))
 }
 
 /// Replaces the file atomically, keeping its owner and permissions.
-pub fn write(path: &Path, endpoint: &Endpoint) -> Result<()> {
+pub fn write(path: &Path, address: &Address) -> Result<()> {
     let update = || {
         let path = path.canonicalize()?;
-        let text = with_endpoint(&std::fs::read_to_string(&path)?, endpoint)?;
+        let text = with_address(&std::fs::read_to_string(&path)?, address)?;
         let temporary = path.with_extension("proreus-tmp");
         // The file may hold a key: `copy` creates the new one with the same permissions.
         std::fs::copy(&path, &temporary)?;
@@ -80,13 +80,13 @@ fn owner(metadata: &std::fs::Metadata) -> (u32, u32) {
     (metadata.uid(), metadata.gid())
 }
 
-pub fn endpoint(text: &str) -> Result<Endpoint> {
+pub fn parse(text: &str) -> Result<Address> {
     let kubeconfig = Kubeconfig::from_yaml(text)?;
     let [cluster] = kubeconfig.clusters.as_slice() else {
         bail!("expected exactly one cluster");
     };
     let cluster = cluster.cluster.as_ref().context("the cluster is empty")?;
-    Ok(Endpoint {
+    Ok(Address {
         server: cluster.server.clone().context("it has no server")?,
         tls_server_name: cluster.tls_server_name.clone(),
     })
@@ -94,7 +94,7 @@ pub fn endpoint(text: &str) -> Result<Endpoint> {
 
 /// Edits the lines instead of writing the parsed file, which could lose
 /// fields that the parser does not know.
-pub fn with_endpoint(text: &str, new: &Endpoint) -> Result<String> {
+pub fn with_address(text: &str, new: &Address) -> Result<String> {
     let mut result = String::new();
     for line in text.lines() {
         let field = line.trim_start();
@@ -116,7 +116,7 @@ pub fn with_endpoint(text: &str, new: &Endpoint) -> Result<String> {
         result.pop();
     }
     ensure!(
-        endpoint(&result).is_ok_and(|endpoint| endpoint == *new),
+        parse(&result).is_ok_and(|address| address == *new),
         "its layout is not supported"
     );
     Ok(result)
@@ -146,25 +146,25 @@ users:
     client-key: /var/lib/kubelet/pki/kubelet-client-current.pem
 ";
 
-    fn local() -> Endpoint {
-        Endpoint {
+    fn local() -> Address {
+        Address {
             server: "https://127.0.0.1:6543".into(),
             tls_server_name: Some("kubernetes".into()),
         }
     }
 
     #[test]
-    fn changes_only_the_endpoint_and_back() {
-        let original = endpoint(KUBELET_CONF).unwrap();
-        let changed = with_endpoint(KUBELET_CONF, &local()).unwrap();
-        assert_eq!(endpoint(&changed).unwrap(), local());
+    fn changes_only_the_address_and_back() {
+        let original = parse(KUBELET_CONF).unwrap();
+        let changed = with_address(KUBELET_CONF, &local()).unwrap();
+        assert_eq!(parse(&changed).unwrap(), local());
         assert_eq!(changed.lines().count(), KUBELET_CONF.lines().count() + 1);
-        assert_eq!(with_endpoint(&changed, &local()).unwrap(), changed);
-        assert_eq!(with_endpoint(&changed, &original).unwrap(), KUBELET_CONF);
+        assert_eq!(with_address(&changed, &local()).unwrap(), changed);
+        assert_eq!(with_address(&changed, &original).unwrap(), KUBELET_CONF);
 
         let no_newline = KUBELET_CONF.trim_end();
-        let changed = with_endpoint(no_newline, &local()).unwrap();
-        assert_eq!(with_endpoint(&changed, &original).unwrap(), no_newline);
+        let changed = with_address(no_newline, &local()).unwrap();
+        assert_eq!(with_address(&changed, &original).unwrap(), no_newline);
     }
 
     #[test]
@@ -175,7 +175,7 @@ users:
         );
         let inline = "clusters: [{name: a, cluster: {server: 'https://a:6443'}}]";
         for text in [two_clusters.as_str(), inline, ""] {
-            assert!(with_endpoint(text, &local()).is_err(), "{text}");
+            assert!(with_address(text, &local()).is_err(), "{text}");
         }
     }
 
@@ -205,20 +205,20 @@ users:
             ("http://10.0.0.1", None),
             ("https://proxy/cluster", None),
         ] {
-            let endpoint = Endpoint {
+            let address = Address {
                 server: server.into(),
                 tls_server_name: None,
             };
-            assert_eq!(endpoint.host_and_port().ok().as_deref(), expected);
+            assert_eq!(address.host_and_port().ok().as_deref(), expected);
         }
     }
 
     #[test]
     fn survives_toml() {
-        for endpoint in [endpoint(KUBELET_CONF).unwrap(), local()] {
+        for address in [parse(KUBELET_CONF).unwrap(), local()] {
             assert_eq!(
-                toml::from_str::<Endpoint>(&endpoint.to_toml()).unwrap(),
-                endpoint
+                toml::from_str::<Address>(&address.to_toml()).unwrap(),
+                address
             );
         }
     }

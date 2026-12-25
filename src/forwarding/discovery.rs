@@ -17,52 +17,53 @@ use kube::{Api, Client, Config};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-use crate::credentials::Credentials;
-use crate::health::SERVER_NAME;
-use crate::pool::Pool;
-use crate::saved_list::SavedList;
-use crate::seeds;
+use crate::forwarding::backends::Backends;
+use crate::forwarding::credentials::Credentials;
+use crate::forwarding::saved_list::SavedList;
+use crate::forwarding::seeds;
+use crate::local_endpoint::SERVER_NAME;
 
 const DEFAULT_PORT: u16 = 6443;
 
-/// `endpoint` is where to reach the API: proreus's own listener, so that the
-/// watch fails over like any other node client.
+/// The watch goes through `local_endpoint`, proreus's own listener, so that it
+/// fails over like any other node client.
 pub async fn run(
-    pool: Arc<Pool>,
+    backends: Arc<Backends>,
     seeds: Vec<String>,
     saved_list: PathBuf,
     credentials: Credentials,
-    endpoint: SocketAddr,
+    local_endpoint: SocketAddr,
 ) {
     let saved = SavedList::load(saved_list);
     let known = saved.addrs().to_vec();
     let listed = Notify::new();
     let use_seeds = async {
         tokio::select! {
-            () = seeds::run(&pool, &seeds, &known) => {}
+            () = seeds::run(&backends, &seeds, &known) => {}
             () = listed.notified() => {}
         }
         future::pending::<()>().await;
     };
     tokio::select! {
         () = use_seeds => {}
-        () = follow(&pool, saved, credentials, endpoint, &listed) => {}
+        () = follow(&backends, saved, credentials, local_endpoint, &listed) => {}
     }
 }
 
 /// Watches the EndpointSlice, starting over whenever the credentials change.
 async fn follow(
-    pool: &Pool,
+    backends: &Backends,
     mut saved: SavedList,
     mut credentials: Credentials,
-    endpoint: SocketAddr,
+    local_endpoint: SocketAddr,
     listed: &Notify,
 ) {
     loop {
         let config = credentials.borrow_and_update().clone();
         let watch = async {
             if let Some(config) = config
-                && let Err(error) = watch(pool, &mut saved, config, endpoint, listed).await
+                && let Err(error) =
+                    watch(backends, &mut saved, config, local_endpoint, listed).await
             {
                 warn!("cannot watch the API servers: {error:#}");
             }
@@ -79,22 +80,22 @@ async fn follow(
     }
 }
 
-/// Applies every version of the EndpointSlice to the pool.
+/// Applies every version of the EndpointSlice to the backends.
 ///
 /// The RBAC rule covers this one object only, so requests must select it by
 /// name, which `watch_object` does.
 async fn watch(
-    pool: &Pool,
+    backends: &Backends,
     saved: &mut SavedList,
     mut config: Config,
-    endpoint: SocketAddr,
+    local_endpoint: SocketAddr,
     listed: &Notify,
 ) -> Result<()> {
     use futures::StreamExt;
     use kube::runtime::WatchStreamExt;
 
     // The kubeconfig's own server may be proreus or a load balancer; never use it.
-    config.cluster_url = format!("https://{endpoint}").parse()?;
+    config.cluster_url = format!("https://{local_endpoint}").parse()?;
     config.tls_server_name = Some(SERVER_NAME.into());
     config.proxy_url = None;
     let client = Client::try_from(config).context("creating the client")?;
@@ -110,8 +111,8 @@ async fn watch(
                     continue;
                 }
                 info!(?addrs, "received the API server list");
-                pool.update(&addrs, Instant::now());
-                pool.set_list_received(SystemTime::now());
+                backends.update(&addrs, Instant::now());
+                backends.set_list_received(SystemTime::now());
                 saved.store(&addrs);
                 listed.notify_one();
             }

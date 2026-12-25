@@ -19,11 +19,10 @@ use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 
 use crate::config::Health;
-use crate::credentials::Credentials;
-use crate::pool::{Failure, Pool};
+use crate::forwarding::backends::{Backends, Failure};
+use crate::forwarding::credentials::Credentials;
+use crate::local_endpoint::SERVER_NAME;
 
-/// Always present in the API server certificates that kubeadm issues.
-pub const SERVER_NAME: &str = "kubernetes";
 const REQUEST: &[u8] =
     b"GET /readyz HTTP/1.1\r\nHost: kubernetes\r\nUser-Agent: proreus\r\nConnection: close\r\n\r\n";
 
@@ -31,7 +30,7 @@ const REQUEST: &[u8] =
 ///
 /// The TLS settings are only rebuilt when the credentials change, so that TLS
 /// sessions can be resumed between checks.
-pub async fn run(pool: Arc<Pool>, options: Health, mut credentials: Credentials) {
+pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Credentials) {
     let mut tls = connector(None).expect("no credentials to fail on");
     credentials.mark_changed();
     loop {
@@ -41,15 +40,15 @@ pub async fn run(pool: Arc<Pool>, options: Health, mut credentials: Credentials)
                 Err(error) => warn!("cannot use the credentials for health checks: {error}"),
             }
         }
-        check_all(&pool, &options, &tls).await;
-        let interval = if pool.any_healthy() {
+        check_all(&backends, &options, &tls).await;
+        let interval = if backends.any_healthy() {
             options.interval_ms
         } else {
             options.all_unhealthy_interval_ms
         };
         tokio::select! {
             () = time::sleep(jitter(interval)) => {}
-            () = pool.backend_added() => {}
+            () = backends.backend_added() => {}
         }
     }
 }
@@ -59,24 +58,24 @@ fn jitter(interval_ms: u64) -> Duration {
     Duration::from_millis(interval_ms).mul_f64(0.8 + 0.4 * fastrand::f64())
 }
 
-async fn check_all(pool: &Pool, options: &Health, tls: &TlsConnector) {
+async fn check_all(backends: &Backends, options: &Health, tls: &TlsConnector) {
     match if_addrs::get_if_addrs() {
         Ok(interfaces) => {
-            pool.set_node_ips(&interfaces.iter().map(|i| i.ip()).collect::<HashSet<_>>());
+            backends.set_node_ips(&interfaces.iter().map(|i| i.ip()).collect::<HashSet<_>>());
         }
         Err(error) => warn!("cannot list this node's addresses: {error}"),
     }
 
     let limit = Duration::from_millis(options.timeout_ms);
     let mut checks = JoinSet::new();
-    for addr in pool.addrs_to_check() {
+    for addr in backends.addrs_to_check() {
         let tls = tls.clone();
         checks.spawn(async move { (addr, check(addr, &tls, limit).await) });
     }
     while let Some(Ok((addr, result))) = checks.join_next().await {
-        pool.record(addr, result, Instant::now());
+        backends.record(addr, result, Instant::now());
     }
-    pool.sweep(Instant::now());
+    backends.sweep(Instant::now());
 }
 
 /// Checks one API server.
