@@ -50,6 +50,10 @@ _Avoid_: static backend, default server
 All backends known at the moment. The `default/kubernetes` EndpointSlice is the authority.
 _Avoid_: pool, member list
 
+**Removed backend**:
+A backend that has left the backend list, but that Proreus still knows.
+_Avoid_: dead backend, old backend
+
 **Saved list**:
 The last usable backend list, kept on disk for the next start.
 _Avoid_: cache, state file
@@ -73,3 +77,7 @@ _Avoid_: panic mode
 **Takeover**:
 Making kubelet and other node clients of a node that has already joined the cluster go through the local endpoint. It can be undone.
 _Avoid_: join, bootstrap, migration
+
+**Restore**:
+Undoing the takeover, so that the node clients use their original address again.
+_Avoid_: rollback, release, uninstall
