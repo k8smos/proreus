@@ -13,6 +13,8 @@ const USAGE: &str = "\
 usage: proreus [CONFIG_FILE]                run the proxy
        proreus install [--seed ADDRESS]...  install it as a service and take over this node
        proreus uninstall                    restore this node and remove the service
+       proreus takeover                     only take over this node, with proreus already running
+       proreus restore                      only restore this node, and leave proreus running
        proreus enable kube-proxy            make kube-proxy use proreus, on all nodes
        proreus disable kube-proxy           restore kube-proxy, on all nodes
        proreus --help | --version";
@@ -43,6 +45,8 @@ fn main() -> Result<()> {
     match args.as_slice() {
         ["install", options @ ..] => runtime.block_on(takeover::install(&parse_seeds(options)?)),
         ["uninstall"] => runtime.block_on(takeover::uninstall()),
+        ["takeover"] => runtime.block_on(takeover::takeover()),
+        ["restore"] => runtime.block_on(takeover::restore()),
         ["enable", "kube-proxy"] => runtime.block_on(kube_proxy::enable()),
         ["disable", "kube-proxy"] => runtime.block_on(kube_proxy::disable()),
         [] => runtime.block_on(run(CONFIG)),

@@ -27,7 +27,7 @@ const ORIGINAL: &str = "proreus/original";
 /// The annotation of the Pods that holds the address they started with.
 const SERVER: &str = "proreus/server";
 
-const NAME: &str = "kube-proxy";
+pub const NAME: &str = "kube-proxy";
 const NAMESPACE: &str = "kube-system";
 const KUBECONFIG: &str = "kubeconfig.conf";
 const ROLLOUT_LIMIT: Duration = Duration::from_secs(600);

@@ -15,4 +15,4 @@ There is no TLS and no login. With an address that other machines can reach, lim
 
 `backend` is the address of the API server, such as `10.0.0.11:6443`. Only API servers in the current list are shown. While none of them is healthy, Proreus may use one that has left the list, which does not appear here.
 
-`node_client` is `kubelet`, `kube-scheduler` or `kube-controller-manager`. A component without a kubeconfig on this node has no value. When the value is 0, the log contains a warning with the reason. To repair it, run `proreus install` again.
+`node_client` is `kubelet`, `kube-scheduler` or `kube-controller-manager`. A component without a kubeconfig on this node has no value. When the value is 0, the log contains a warning with the reason. To repair it, run `proreus install` again, or `proreus takeover` if you deployed proreus without `install`.

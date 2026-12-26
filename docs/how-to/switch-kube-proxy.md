@@ -26,8 +26,8 @@ Do this before you uninstall proreus from any node.
 
 ## If you deploy proreus without `proreus install`
 
-Tell the cluster that the node has proreus, with its listen address:
+Run this on every node first. It also tells the cluster that the node has proreus:
 
 ```bash
-kubectl annotate node NAME proreus/listen=127.0.0.1:6543
+proreus takeover
 ```

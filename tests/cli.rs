@@ -30,7 +30,11 @@ fn prints_the_version() {
 fn explains_the_usage() {
     let help = proreus("--help");
     assert!(help.status.success());
-    assert!(help.stdout.starts_with(b"usage: proreus"));
+    let usage = str::from_utf8(&help.stdout).unwrap();
+    assert!(usage.starts_with("usage: proreus"));
+    for command in ["install", "uninstall", "takeover", "restore"] {
+        assert!(usage.contains(&format!("\n       proreus {command} ")));
+    }
 
     let unknown = proreus("--unknown");
     assert!(!unknown.status.success());

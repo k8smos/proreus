@@ -11,7 +11,7 @@ Proreus is a small proxy that runs on every node of a kubeadm cluster. It gives 
 - Checks `/readyz` of every API server, and moves connections away from one that fails.
 - Follows the cluster when control plane nodes are added or removed.
 - Takes over kubelet, and on control plane nodes also the scheduler and controller-manager. kube-proxy can be switched with one command, and Cilium with two Helm values.
-- Restores the original addresses when it is uninstalled.
+- Restores the original addresses when it is uninstalled, or with a command of its own.
 
 It is written in Rust, and uses about 7 MB of memory.
 

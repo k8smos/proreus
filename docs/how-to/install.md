@@ -61,6 +61,20 @@ The service runs as root, but in a sandbox: it has no capabilities, and its file
 
 It does not protect secrets. A compromised proxy can still read kubelet's credentials and act as the node. On a control plane node, it can also read `admin.conf`, `controller-manager.conf` and the private key of the cluster CA, and so control the whole cluster. The [design](../design.md#sandbox) lists what else remains possible.
 
+## Deploy without `install`
+
+You can also deploy proreus with your own tools, such as Ignition, cloud-init or Cluster API:
+
+1. On every node, put the binary, `/etc/proreus/config.toml` and the [service file](../../deploy/proreus.service) in place, then enable and start the service.
+2. Once per cluster, apply [deploy/rbac.yaml](../../deploy/rbac.yaml).
+3. On every node, after it has joined the cluster:
+
+   ```bash
+   proreus takeover
+   ```
+
+This takes over the components in the same way as `install`. To undo it while proreus keeps running, use `proreus restore`.
+
 ## Update proreus
 
 Download the new version as above, then install it again, node by node. This also updates the service file, and keeps the configuration:
@@ -71,7 +85,7 @@ proreus install
 
 This interrupts the connections of the node's components for a moment. They reconnect by themselves. `install` may restart one that has not reconnected yet.
 
-If the update fails, `install` puts the previous service file back and restarts the service. It cannot restore the binary that you overwrote: if the new version is the problem, download the old one again, put it in the same place and run `systemctl restart proreus`.
+If the update fails, `install` puts the previous service file back, and the service runs again if it did before. It cannot restore the binary that you overwrote: if the new version is the problem, download the old one again, put it in the same place and run `systemctl restart proreus`.
 
 To go back to an older version after a successful update, run `proreus install` with the old binary. Restarting the service is not enough: a version that does not report to the watchdog of the new service file is ended every 30 seconds.
 
@@ -83,7 +97,7 @@ If kube-proxy or Cilium use proreus, switch them back first. Then, on every node
 proreus uninstall
 ```
 
-The components get their original addresses back. The configuration file, the binary and the permissions stay. To remove them too:
+The components get their original addresses back. A node that was taken over by version 0.1.0-rc.1 gets the cluster endpoint instead, unless you run `proreus uninstall` with that version before you update. The configuration file, the binary and the permissions stay. To remove them too:
 
 ```bash
 rm -r /etc/proreus /usr/local/bin/proreus

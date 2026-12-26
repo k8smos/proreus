@@ -3,6 +3,7 @@
 //! Nothing here does I/O or reads the clock, so every rule can be unit-tested.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,73 @@ pub fn restore_step(current: &Address, listen: SocketAddr, connected: bool) -> S
         (true, _) => Step::ChangeAddress,
         (false, true) => Step::OnlyRestart,
         (false, false) => Step::Nothing,
+    }
+}
+
+/// What is left to do for the service when a failed installation is undone.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServiceStep {
+    Nothing,
+    /// Stopping it could cut off a node client.
+    Keep,
+    Stop,
+    Remove,
+}
+
+/// `existed` and `started` describe the service before the installation. `needed`
+/// is whether a node client of this node may depend on it now.
+pub fn service_step(existed: bool, started: bool, needed: bool) -> ServiceStep {
+    match (existed, started, needed) {
+        (true, true, _) => ServiceStep::Nothing,
+        (_, _, true) => ServiceStep::Keep,
+        (true, false, false) => ServiceStep::Stop,
+        (false, _, false) => ServiceStep::Remove,
+    }
+}
+
+/// The names of the node clients that depend on the service.
+#[derive(Default)]
+pub struct Dependents {
+    confirmed: Vec<String>,
+    /// Those that may depend on it.
+    unconfirmed: Vec<String>,
+}
+
+impl Dependents {
+    /// `configured` is whether the node client is set to use the local endpoint,
+    /// and `connected` whether it is connected to it. `None` if that is unknown.
+    pub fn add(&mut self, name: &str, configured: Option<bool>, connected: Option<bool>) {
+        match (configured, connected) {
+            (Some(true), _) | (_, Some(true)) => self.confirmed.push(name.into()),
+            (Some(false), Some(false)) => {}
+            (None, _) | (_, None) => self.unconfirmed.push(name.into()),
+        }
+    }
+
+    /// Whether the service has to be kept. A doubt is enough.
+    pub fn need_service(&self) -> bool {
+        !self.confirmed.is_empty() || !self.unconfirmed.is_empty()
+    }
+}
+
+/// The reason to keep the service.
+impl fmt::Display for Dependents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let confirmed = self.confirmed.join(", ");
+        let unconfirmed = self.unconfirmed.join(", ");
+        if !confirmed.is_empty() {
+            write!(f, "it is still needed by {confirmed}")?;
+        }
+        if !confirmed.is_empty() && !unconfirmed.is_empty() {
+            write!(f, ", and ")?;
+        }
+        if !unconfirmed.is_empty() {
+            write!(
+                f,
+                "it cannot be confirmed whether it is still needed by {unconfirmed}"
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -127,6 +195,58 @@ mod tests {
         ] {
             assert_eq!(restore_step(current, listen, connected), expected);
         }
+    }
+
+    #[test]
+    fn undo_leaves_the_service_as_it_was_unless_it_is_needed() {
+        for (existed, started, needed, expected) in [
+            (true, true, false, ServiceStep::Nothing),
+            (true, true, true, ServiceStep::Nothing),
+            (true, false, false, ServiceStep::Stop),
+            (true, false, true, ServiceStep::Keep),
+            (false, false, false, ServiceStep::Remove),
+            (false, false, true, ServiceStep::Keep),
+            // It was running, but its file was gone.
+            (false, true, false, ServiceStep::Remove),
+            (false, true, true, ServiceStep::Keep),
+        ] {
+            assert_eq!(service_step(existed, started, needed), expected);
+        }
+    }
+
+    #[test]
+    fn a_doubt_about_a_dependent_keeps_the_service() {
+        let reason = |facts: &[(&str, Option<bool>, Option<bool>)]| {
+            let mut dependents = Dependents::default();
+            for (name, configured, connected) in facts {
+                dependents.add(name, *configured, *connected);
+            }
+            dependents.need_service().then(|| dependents.to_string())
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(reason(&[("kubelet", no, no)]), None);
+        for (configured, connected) in [(yes, no), (yes, None), (no, yes), (None, yes)] {
+            assert_eq!(
+                reason(&[("kubelet", configured, connected)]).unwrap(),
+                "it is still needed by kubelet"
+            );
+        }
+        for (configured, connected) in [(None, no), (no, None), (None, None)] {
+            assert_eq!(
+                reason(&[("kube-proxy", configured, connected)]).unwrap(),
+                "it cannot be confirmed whether it is still needed by kube-proxy"
+            );
+        }
+        assert_eq!(
+            reason(&[
+                ("kubelet", yes, yes),
+                ("kube-proxy", None, None),
+                ("other programs", None, None),
+            ])
+            .unwrap(),
+            "it is still needed by kubelet, and it cannot be confirmed \
+            whether it is still needed by kube-proxy, other programs"
+        );
     }
 
     #[test]
