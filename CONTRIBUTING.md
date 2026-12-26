@@ -25,6 +25,14 @@ For a change to installing, removing or switching components, also run the test 
 cargo test --test kind -- --ignored
 ```
 
+For a change to forwarding, also break CP nodes of a cluster with 3 CP nodes and 2 workers. This takes about 20 minutes and 4 GB of memory:
+
+```bash
+cargo test --test kind_failures -- --ignored --nocapture
+```
+
+It does not run on pull requests. The [Failures](.github/workflows/failures.yaml) workflow runs it on `main` every day, and on any branch on request: `gh workflow run failures.yaml --ref BRANCH`. If it only fails sometimes, do not just run it again: open an issue with the log.
+
 ## Style
 
 Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html), except for rules marked for a single codebase, such as Chrome or Fuchsia. Where this file is stricter, it wins.

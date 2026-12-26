@@ -252,25 +252,27 @@ impl Cluster {
         }
     }
 
-    /// The backend list of a node, with the number of forwarded connections.
-    fn backends(&self, node: &str) -> Vec<(String, usize)> {
+    /// A metric of every backend in the list of a node, by address.
+    fn backends(&self, node: &str, metric: &str) -> Vec<(String, usize)> {
+        let prefix = format!("proreus_backend_{metric}{{backend=\"");
         let metrics = self.run(node, METRICS);
         let backends = metrics.lines().filter_map(|line| {
-            let line = line.strip_prefix("proreus_backend_connections{backend=\"")?;
-            let (address, connections) = line.split_once(":6443\"} ")?;
-            Some((address.into(), connections.parse().unwrap()))
+            let (address, value) = line.strip_prefix(&prefix)?.split_once(":6443\"} ")?;
+            Some((address.into(), value.parse().unwrap()))
         });
         backends.collect()
     }
 
-    fn wait_for_backend_list(&self, node: &str, addresses: &[String]) {
+    /// Waits until the backend list has exactly these addresses, and all are healthy.
+    /// One that returns to the list is not used before.
+    fn wait_for_backends(&self, node: &str, addresses: &[String]) {
         wait_until(LIMIT, || {
-            let backends = self.backends(node);
+            let backends = self.backends(node, "healthy");
             let expected = backends.len() == addresses.len()
                 && backends
                     .iter()
-                    .all(|(address, _)| addresses.contains(address));
-            check(expected, format!("{node}: {backends:?}"))
+                    .all(|(address, healthy)| *healthy == 1 && addresses.contains(address));
+            check(expected, format!("{node}: healthy: {backends:?}"))
         });
     }
 
@@ -289,7 +291,7 @@ impl Cluster {
     fn assert_new_connections_use(&self, node: &str, address: &str) {
         self.run(node, "systemctl restart kubelet");
         wait_until(LIMIT, || {
-            let backends = self.backends(node);
+            let backends = self.backends(node, "connections");
             let used = backends.iter().any(|(a, n)| a == address && *n > 0);
             check(used, format!("{node}: {address} is not used: {backends:?}"))
         });
@@ -307,7 +309,7 @@ impl Cluster {
             self.wait_for_node_clients(node);
             let local = self.address(node);
             wait_until(LIMIT, || {
-                let backends = self.backends(node);
+                let backends = self.backends(node, "connections");
                 let is_worker = WORKERS.contains(&node);
                 let expected = backends.len() == addresses.len()
                     && backends.iter().all(|(address, connections)| {
@@ -326,7 +328,7 @@ impl Cluster {
         self.run(BROKEN, "systemctl restart kubelet");
         let addresses = CP_NODES.map(|node| self.address(node));
         for_each(nodes(), |node| {
-            self.wait_for_backend_list(node, &addresses);
+            self.wait_for_backends(node, &addresses);
         });
         self.assert_new_connections_use(BROKEN, &self.address(BROKEN));
         self.wait_until_ready();
@@ -407,7 +409,7 @@ impl Cluster {
         );
         self.run(OBSERVER, &format!("{KUBECTL} delete node {REPLACED}"));
         for_each(nodes().filter(|node| *node != REPLACED), |node| {
-            self.wait_for_backend_list(node, &addresses);
+            self.wait_for_backends(node, &addresses);
             self.wait_for_cut(node, &address);
         });
 
@@ -419,7 +421,7 @@ impl Cluster {
         );
         addresses.push(address.clone());
         for_each(nodes(), |node| {
-            self.wait_for_backend_list(node, &addresses);
+            self.wait_for_backends(node, &addresses);
             self.wait_for_node_clients(node);
         });
         for node in WORKERS {
@@ -447,7 +449,7 @@ impl Cluster {
         self.wait_until_ready();
         self.wait_for_heartbeats();
         for_each(nodes(), |node| {
-            self.wait_for_backend_list(node, &addresses);
+            self.wait_for_backends(node, &addresses);
             self.wait_for_node_clients(node);
         });
         assert_eq!(WORKERS.map(|node| self.run(node, KUBELET)), kubelets);
