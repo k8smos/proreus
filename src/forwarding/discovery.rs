@@ -1,7 +1,8 @@
 //! Keeps the backend list up to date.
 //!
 //! The `default/kubernetes` EndpointSlice is the source of truth. Until it can
-//! be read, the seeds and the saved list are used instead.
+//! be read, the seeds and the saved list are used instead. After that, the seeds
+//! are only tried again while no known backend is healthy.
 
 use std::future;
 use std::net::{IpAddr, SocketAddr};
@@ -39,10 +40,12 @@ pub async fn run(
     let listed = Notify::new();
     let use_seeds = async {
         tokio::select! {
-            () = seeds::run(&backends, &seeds, &known) => {}
+            // First, so that the seeds never replace a list that was just received.
+            biased;
             () = listed.notified() => {}
+            () = seeds::run(&backends, &seeds, &known) => {}
         }
-        future::pending::<()>().await;
+        seeds::retry(&backends, &seeds).await;
     };
     tokio::select! {
         () = use_seeds => {}
