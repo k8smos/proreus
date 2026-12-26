@@ -116,6 +116,7 @@ pub async fn take_over_node(listen: SocketAddr, taken_over: &mut TakenOver) -> R
     let local = cluster::local_endpoint(listen);
     let node = get_node(&kubelet, &local).await?;
     taken_over.was_ready = is_ready(&node);
+    let name = node.metadata.name.context("this node has no name")?;
     let annotations = node.metadata.annotations.unwrap_or_default();
     let was_marked = annotations.contains_key(kube_proxy::NODE_MARK);
 
@@ -155,7 +156,7 @@ pub async fn take_over_node(listen: SocketAddr, taken_over: &mut TakenOver) -> R
             wait_for_kubelet(&path, taken_over.was_ready).await?;
         }
     }
-    let kube_proxy = kube_proxy::address(&kubelet, &local).await?;
+    let kube_proxy_bypasses = kube_proxy::bypasses(&kubelet, &local, &name, listen).await?;
     // Last, so that a failed takeover leaves no mark.
     if let Err(error) = mark_node(&kubelet, Some(listen)).await {
         if !was_marked {
@@ -167,7 +168,7 @@ pub async fn take_over_node(listen: SocketAddr, taken_over: &mut TakenOver) -> R
     if !taken_over.was_ready {
         println!("The node is still not Ready, as before. Does it have a CNI plugin?");
     }
-    if kube_proxy.is_some_and(|address| !address.uses(listen)) {
+    if kube_proxy_bypasses {
         println!("kube-proxy still bypasses proreus. Once all nodes have proreus, run");
         println!("`proreus enable kube-proxy` on a CP node.");
     }
@@ -186,10 +187,8 @@ pub async fn restore_node(listen: SocketAddr) -> Result<()> {
         let address = kubeconfig::read(&kubelet)?;
         was_ready = is_ready(&get_node(&kubelet, &address).await?);
         ensure!(
-            !kube_proxy::address(&kubelet, &address)
-                .await?
-                .is_some_and(|address| address.uses(listen)),
-            "kube-proxy uses proreus: run `proreus disable kube-proxy` on a CP node first"
+            !kube_proxy::was_switched(&kubelet, &address, listen).await?,
+            "kube-proxy is switched to proreus: run `proreus disable kube-proxy` on a CP node first"
         );
     }
     let others = node_client::other_clients(listen)?;
@@ -278,13 +277,13 @@ pub async fn dependents(listen: SocketAddr) -> Dependents {
     dependents
 }
 
-/// Whether kube-proxy is configured to use the local endpoint. `None` if the
+/// Whether kube-proxy was switched to the local endpoint. `None` if the
 /// cluster does not tell.
 async fn kube_proxy_uses(listen: SocketAddr) -> Option<bool> {
     let kubelet = NodeClient::Kubelet.kubeconfig();
     let address = kubeconfig::read(&kubelet).ok()?;
-    let kube_proxy = kube_proxy::address(&kubelet, &address).await.ok()?;
-    Some(kube_proxy.is_some_and(|address| address.uses(listen)))
+    let was_switched = kube_proxy::was_switched(&kubelet, &address, listen).await;
+    was_switched.ok()
 }
 
 async fn restore_node_client(

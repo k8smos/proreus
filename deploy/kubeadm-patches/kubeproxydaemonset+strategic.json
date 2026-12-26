@@ -1,0 +1,30 @@
+{
+  "spec": {
+    "template": {
+      "spec": {
+        "volumes": [
+          {
+            "name": "kube-proxy",
+            "configMap": null,
+            "projected": {
+              "sources": [
+                {
+                  "configMap": {
+                    "name": "kube-proxy",
+                    "items": [{"key": "config.conf", "path": "config.conf"}]
+                  }
+                },
+                {
+                  "configMap": {
+                    "name": "proreus-kube-proxy",
+                    "items": [{"key": "kubeconfig.conf", "path": "kubeconfig.conf"}]
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
