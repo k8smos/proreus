@@ -281,6 +281,8 @@ fn installs_switches_and_uninstalls() {
 
     for node in NODES {
         cluster.copy_binary(node);
+        // systemd-tmpfiles does this at boot, but kind turns it off.
+        cluster.run(node, "mkdir -p /run/user");
     }
     cluster.run(CONTROL_PLANE, "proreus install");
     let error = cluster.refused(CONTROL_PLANE, "proreus enable kube-proxy");
