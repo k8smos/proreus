@@ -22,6 +22,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -263,11 +264,19 @@ async fn credentials_reload_only_when_a_file_changes() {
     assert!(credentials.borrow().is_some());
 }
 
-/// How often the fake API server sent the EndpointSlice.
+/// How often the fake API server sent the EndpointSlice, and how many watches it
+/// accepted.
 #[derive(Clone, Copy, Default)]
 struct Sent {
     lists: u32,
+    watches: u32,
     events: u32,
+}
+
+struct ApiServer {
+    sent: watch::Receiver<Sent>,
+    /// Aborting it also closes all connections.
+    task: AbortHandle,
 }
 
 /// Serves `/readyz` and the EndpointSlice, only to clients with a certificate.
@@ -275,14 +284,15 @@ fn start_api_server(
     cluster: &Cluster,
     listener: TcpListener,
     slice: watch::Receiver<Value>,
-) -> watch::Receiver<Sent> {
+) -> ApiServer {
     let acceptor = cluster.acceptor();
     let (sent, sent_receiver) = watch::channel(Sent::default());
     let sent = Arc::new(sent);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
         while let Ok((stream, _)) = listener.accept().await {
             let (acceptor, slice, sent) = (acceptor.clone(), slice.clone(), sent.clone());
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let Ok(mut stream) = acceptor.accept(stream).await else {
                     return;
                 };
@@ -292,7 +302,10 @@ fn start_api_server(
             });
         }
     });
-    sent_receiver
+    ApiServer {
+        sent: sent_receiver,
+        task: task.abort_handle(),
+    }
 }
 
 async fn serve_api(
@@ -313,6 +326,7 @@ async fn serve_api(
         if request.contains("watch=true") {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
             stream.write_all(head.as_bytes()).await.unwrap();
+            sent.send_modify(|sent| sent.watches += 1);
             while slice.changed().await.is_ok() {
                 let event = json!({"type": "MODIFIED", "object": *slice.borrow_and_update()});
                 let event = format!("{event}\n");
@@ -384,7 +398,7 @@ async fn follows_the_api_server_list() {
     let cluster = Cluster::new();
     let (list, list_receiver) = watch::channel(slice(&["10.0.0.1", "10.0.0.2"], 6443));
     let (listener, server) = listen().await;
-    let mut sent = start_api_server(&cluster, listener, list_receiver);
+    let mut sent = start_api_server(&cluster, listener, list_receiver).sent;
     let saved_list = cluster.path("state/backends");
     std::fs::create_dir(cluster.path("state")).unwrap();
     std::fs::write(&saved_list, "10.0.0.8:6443\n").unwrap();
@@ -438,8 +452,7 @@ async fn follows_the_api_server_list() {
 
 /// A node whose clients use a proxy that runs as a whole.
 ///
-/// The times are short, but like the defaults, a dead backend is noticed before
-/// `removed_grace` ends.
+/// The times are short: a dead backend is noticed after less than a second.
 struct Node {
     local_endpoint: SocketAddr,
     saved_list: PathBuf,
@@ -541,7 +554,7 @@ async fn assert_recovery_from_wrong_list(corrected_after: Duration, removed_grac
     let ip = healthy.ip().to_string();
     let dead = SocketAddr::new(DEAD_IP.parse().unwrap(), healthy.port());
     let (list, list_receiver) = watch::channel(slice(&[&ip, DEAD_IP], healthy.port()));
-    start_api_server(&cluster, listener, list_receiver);
+    let server = start_api_server(&cluster, listener, list_receiver);
     let node = Node::start(&cluster, healthy, removed_grace).await;
     node.wait_for_list(&[healthy, dead]).await;
 
@@ -552,6 +565,11 @@ async fn assert_recovery_from_wrong_list(corrected_after: Duration, removed_grac
 
     node.wait_until_it_reaches_the_api().await;
     node.wait_for_list(&[healthy, dead]).await;
+    assert_eq!(
+        server.sent.borrow().watches,
+        1,
+        "the healthy backend should have been kept, not found again through the seed"
+    );
 }
 
 #[tokio::test]
@@ -561,10 +579,36 @@ async fn whole_proxy_recovers_when_a_wrong_list_is_corrected_within_the_grace_pe
 }
 
 #[tokio::test]
-#[ignore = "the node stays cut off, see https://github.com/k8smos/proreus/issues/8"]
 async fn whole_proxy_recovers_when_a_wrong_list_is_corrected_after_the_grace_period() {
     let longer_than_noticing_the_dead_backend = Duration::from_millis(1500);
     let time_to_cut_the_watch = Duration::from_secs(3);
     assert_recovery_from_wrong_list(time_to_cut_the_watch, longer_than_noticing_the_dead_backend)
         .await;
+}
+
+#[tokio::test]
+async fn whole_proxy_recovers_when_the_grace_period_ends_before_the_dead_backend_is_noticed() {
+    let longer_than_noticing_the_dead_backend = Duration::from_secs(2);
+    assert_recovery_from_wrong_list(longer_than_noticing_the_dead_backend, Duration::ZERO).await;
+}
+
+/// The seed is not in the backend list, so the proxy forgets it at first.
+#[tokio::test]
+async fn whole_proxy_tries_the_seeds_again_when_no_known_backend_is_healthy() {
+    let cluster = Cluster::new();
+    let (seed_listener, seed) = listen_on(host_ip()).await;
+    let (listed_listener, listed) = listen_on(host_ip()).await;
+    let ip = seed.ip().to_string();
+    let (list, list_receiver) = watch::channel(slice(&[&ip], listed.port()));
+    start_api_server(&cluster, seed_listener, list_receiver.clone());
+    let mut listed_server = start_api_server(&cluster, listed_listener, list_receiver);
+    let node = Node::start(&cluster, seed, Duration::ZERO).await;
+    node.wait_for_list(&[listed]).await;
+    let left_the_seed = |sent: &Sent| sent.watches > 0;
+    wait_until_sent(&mut listed_server.sent, left_the_seed).await;
+
+    listed_server.task.abort();
+    node.wait_until_it_reaches_the_api().await;
+    list.send_replace(slice(&[&ip], seed.port()));
+    node.wait_for_list(&[seed]).await;
 }

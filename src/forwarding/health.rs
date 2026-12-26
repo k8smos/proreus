@@ -49,7 +49,7 @@ pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Cred
     }
 }
 
-/// Checks more often while no backend is healthy, to recover faster.
+/// Checks more often while no known backend is healthy, to recover faster.
 fn interval_ms(options: &Health, any_healthy: bool) -> u64 {
     if any_healthy {
         options.interval_ms
