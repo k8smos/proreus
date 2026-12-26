@@ -6,6 +6,7 @@ mod local_endpoint;
 pub mod logging;
 mod metrics;
 pub mod takeover;
+mod watchdog;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use crate::forwarding::FixedValues;
 use crate::forwarding::backends::Backends;
 use crate::takeover::Checker;
 
-/// Runs the whole proxy: forwarding, checking the takeover, and metrics. Only
-/// returns if one of them stops.
+/// Runs the whole proxy: forwarding, checking the takeover, metrics, and
+/// reports to the watchdog. Only returns if one of them stops.
 ///
 /// The address of `listener` is used instead of `config.listen`. The
 /// kubeconfigs in `kubeconfig_dir` are checked at once, and then every `check_interval`.
@@ -55,6 +56,7 @@ pub async fn run(
         result = forwarding => result?,
         () = checker.run(check_interval) => {}
         () = metrics => {}
+        () = watchdog::run() => {}
     }
     Ok(())
 }

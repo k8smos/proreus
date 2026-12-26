@@ -31,6 +31,8 @@ const KUBE_PROXY_CONFIG: &str = "kubectl get configmap kube-proxy --namespace ku
 /// It does not have the service's limit on sockets.
 const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property MainPID --value proreus) \
     setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
+/// Prints `ok` if the proxy forwards to an API server.
+const USE_API: &str = "curl --silent --max-time 2 --insecure https://127.0.0.1:6543/readyz";
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
 /// Makes a kubeconfig impossible to replace: nothing can be renamed over a mount.
@@ -170,32 +172,117 @@ impl Cluster {
             self.run(node, sockets).trim(),
             "AF_INET AF_INET6 AF_NETLINK"
         );
+        self.check_unix_sockets(node);
         self.check_io_uring(node);
+    }
+
+    /// Runs a Perl script from this directory in a service with the same sandbox.
+    fn run_probe(&self, node: &str, script: &str, arguments: &str) -> String {
+        self.run(
+            node,
+            &format!(
+                "cd /etc/systemd/system
+                sed -e 's|^ExecStart=.*|ExecStart=/usr/bin/perl /root/{script} {arguments}|' \
+                    -e 's/^Restart=.*/Type=oneshot/' proreus.service > probe.service
+                systemctl daemon-reload && systemctl start probe
+                rm probe.service && systemctl daemon-reload
+                journalctl --sync && journalctl --unit probe --output cat"
+            ),
+        )
+    }
+
+    fn copy_probe(&self, node: &str, script: &str) {
+        let path = format!("{}/tests/{script}", env!("CARGO_MANIFEST_DIR"));
+        self.copy(&path, node, &format!("/root/{script}"));
+    }
+
+    /// Only the socket that the watchdog reads can be reached.
+    fn check_unix_sockets(&self, node: &str) {
+        const PROBE: &str = "unix_sockets.pl";
+        const SYSTEMD: &str = "/run/systemd/private";
+        const DBUS: &str = "/run/dbus/system_bus_socket";
+        const CONTAINERD: &str = "/run/containerd/containerd.sock";
+        const WATCHDOG: &str = "/run/systemd/notify";
+        let connected = |output: &str| -> Vec<String> {
+            let lines = output.lines();
+            lines
+                .filter_map(|line| Some(line.strip_suffix(": connected")?.into()))
+                .collect()
+        };
+        self.copy_probe(node, PROBE);
+        // The nodes of kind have no D-Bus, so something else listens there.
+        self.run(
+            node,
+            &format!(
+                "test ! -e {DBUS} && systemd-run --unit fake-dbus \
+                    --socket-property ListenStream={DBUS} sleep infinity"
+            ),
+        );
+
+        let paths = format!("{SYSTEMD} {DBUS} {CONTAINERD} {WATCHDOG}");
+        // Otherwise the test would prove nothing.
+        let outside = self.run(node, &format!("perl /root/{PROBE} {paths}"));
+        for path in [SYSTEMD, DBUS, CONTAINERD] {
+            let stream = format!("{path}, socket, stream");
+            assert!(connected(&outside).contains(&stream), "{node}: {outside}");
+        }
+        let inside = self.run_probe(node, PROBE, &paths);
+        assert_eq!(
+            connected(&inside),
+            [format!("{WATCHDOG}, socketpair, datagram")],
+            "{node}: {inside}"
+        );
+        self.run(
+            node,
+            "systemctl stop fake-dbus.socket fake-dbus.service && rm -r /run/dbus",
+        );
     }
 
     /// io_uring can create Unix sockets without the system call that
     /// `RestrictAddressFamilies=` filters.
     fn check_io_uring(&self, node: &str) {
-        const PROBE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/io_uring.pl");
-        self.copy(PROBE, node, "/root/io_uring.pl");
+        const PROBE: &str = "io_uring.pl";
+        self.copy_probe(node, PROBE);
         // Otherwise the test would prove nothing.
-        let outside = self.run(node, "perl /root/io_uring.pl");
+        let outside = self.run(node, &format!("perl /root/{PROBE}"));
         assert!(outside.contains("io_uring_setup: allowed"), "{outside}");
         assert!(!outside.contains("not permitted"), "{outside}");
 
-        let inside = self.run(
-            node,
-            "cd /etc/systemd/system
-            sed -e 's|^ExecStart=.*|ExecStart=/usr/bin/perl /root/io_uring.pl|' \
-                -e 's/^Restart=.*/Type=oneshot/' proreus.service > probe.service
-            systemctl daemon-reload && systemctl start probe
-            rm probe.service && systemctl daemon-reload
-            journalctl --sync && journalctl --unit probe --output cat",
-        );
+        let inside = self.run_probe(node, PROBE, "");
         for call in ["io_uring_setup", "io_uring_enter", "io_uring_register"] {
             let denied = format!("{call}: Operation not permitted");
             assert!(inside.contains(&denied), "{node}: {inside}");
         }
+    }
+
+    /// systemd would give up after 5 starts within 10 seconds by default.
+    fn check_recovery_from_crashes(&self, node: &str) {
+        self.run(
+            node,
+            "cp /etc/proreus/config.toml /root/config.toml
+            echo 'unknown = 1' >> /etc/proreus/config.toml
+            systemctl restart proreus",
+        );
+        let restarts = "test $(systemctl show --property NRestarts --value proreus) -gt 5 \
+            && echo enough";
+        self.wait_for(node, restarts, "enough");
+        self.refused(node, USE_API);
+        self.run(node, "mv /root/config.toml /etc/proreus/config.toml");
+        self.wait_for(node, USE_API, "ok");
+    }
+
+    fn check_recovery_from_hang(&self, node: &str) {
+        let timeouts = "journalctl --sync; \
+            journalctl --unit proreus | grep --count 'Watchdog timeout'";
+        // The reports have arrived until now.
+        self.wait_for(node, timeouts, "0");
+        self.run(
+            node,
+            "kill -STOP $(systemctl show --property MainPID --value proreus)",
+        );
+        self.refused(node, USE_API);
+        self.wait_for(node, USE_API, "ok");
+        self.wait_for(node, timeouts, "1");
     }
 
     /// Settings that the sandbox does not allow are refused before any change.
@@ -349,6 +436,9 @@ fn installs_switches_and_uninstalls() {
         cluster.check_certificate_rotation(node);
         cluster.check_proxy_in_sandbox(node);
     }
+    cluster.check_recovery_from_hang(WORKER);
+    cluster.check_recovery_from_crashes(WORKER);
+    cluster.wait_for(CONTROL_PLANE, READY_NODES, "2");
 
     cluster.run(CONTROL_PLANE, "proreus enable kube-proxy");
     for node in NODES {

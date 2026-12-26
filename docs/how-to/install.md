@@ -73,6 +73,8 @@ This interrupts the connections of the node's components for a moment. They reco
 
 If the update fails, `install` puts the previous service file back and restarts the service. It cannot restore the binary that you overwrote: if the new version is the problem, download the old one again, put it in the same place and run `systemctl restart proreus`.
 
+To go back to an older version after a successful update, run `proreus install` with the old binary. Restarting the service is not enough: a version that does not report to the watchdog of the new service file is ended every 30 seconds.
+
 ## Uninstall
 
 If kube-proxy or Cilium use proreus, switch them back first. Then, on every node:
