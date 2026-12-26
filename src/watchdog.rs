@@ -21,8 +21,9 @@ pub async fn run() {
     let (Some(limit), Some(notify_socket)) = (limit, notify_socket) else {
         return future::pending().await;
     };
+    let mut connection = None;
     loop {
-        if let Err(error) = report(&notify_socket).await {
+        if let Err(error) = report(&mut connection, &notify_socket).await {
             warn!("cannot report to the watchdog: {error}");
         }
         // Often enough that one report may fail.
@@ -40,12 +41,38 @@ fn report_limit(microseconds: Option<&str>, pid: Option<&str>, own_pid: u32) -> 
     Some(Duration::from_micros(microseconds))
 }
 
-async fn report(notify_socket: &Path) -> io::Result<()> {
-    // The sandbox does not allow `UnixDatagram::unbound()`. One end of a pair can
-    // be connected to something else, but only to datagram sockets.
-    let (socket, _other_end) = UnixDatagram::pair()?;
-    socket.connect(notify_socket)?;
-    socket.send(b"WATCHDOG=1").await?;
+/// Kept open, so that reports do not need free file descriptors.
+struct Connection {
+    socket: UnixDatagram,
+    /// Only reserves a file descriptor, because opening a connection needs two.
+    _other_end: UnixDatagram,
+}
+
+impl Connection {
+    fn open(notify_socket: &Path) -> io::Result<Self> {
+        // The sandbox does not allow `UnixDatagram::unbound()`. One end of a pair can
+        // be connected to something else, but only to datagram sockets.
+        let (socket, other_end) = UnixDatagram::pair()?;
+        socket.connect(notify_socket)?;
+        Ok(Self {
+            socket,
+            _other_end: other_end,
+        })
+    }
+}
+
+/// Uses the connection of the last report, and only opens a new one if that fails.
+async fn report(connection: &mut Option<Connection>, notify_socket: &Path) -> io::Result<()> {
+    const MESSAGE: &[u8] = b"WATCHDOG=1";
+    if let Some(open) = connection
+        && open.socket.send(MESSAGE).await.is_ok()
+    {
+        return Ok(());
+    }
+    // Frees its file descriptors first: there may be no others.
+    *connection = None;
+    let new = connection.insert(Connection::open(notify_socket)?);
+    new.socket.send(MESSAGE).await?;
     Ok(())
 }
 

@@ -198,7 +198,7 @@ impl Cluster {
         self.copy(&path, node, &format!("/root/{script}"));
     }
 
-    /// Only the socket that the watchdog reads can be reached.
+    /// Of these sockets, only the one that the watchdog reads can be reached.
     fn check_unix_sockets(&self, node: &str) {
         const PROBE: &str = "unix_sockets.pl";
         const SYSTEMD: &str = "/run/systemd/private";
@@ -273,6 +273,18 @@ impl Cluster {
         self.wait_for(node, USE_API, "ok");
     }
 
+    fn check_limits(&self, node: &str) {
+        let limits = self.run(
+            node,
+            "cat /proc/$(systemctl show --property MainPID --value proreus)/limits",
+        );
+        for (name, limit) in [("Max core file size", "0"), ("Max open files", "65536")] {
+            let line = limits.lines().find_map(|line| line.strip_prefix(name));
+            let values: Vec<_> = line.unwrap().split_whitespace().take(2).collect();
+            assert_eq!(values, [limit, limit], "{node}: {limits}");
+        }
+    }
+
     /// Without reports, the process would not live this long.
     fn check_watchdog_reports(&self, node: &str) {
         let outlived_limit = "test $(ps -o etimes= \
@@ -289,6 +301,9 @@ impl Cluster {
         self.refused(node, USE_API);
         self.wait_for(node, USE_API, "ok");
         self.wait_for(node, WATCHDOG_TIMEOUTS, "1");
+        // SIGKILL writes no core dump.
+        let log = self.run(node, "journalctl --unit proreus --output cat");
+        assert!(log.contains("code=killed, status=9/KILL"), "{log}");
     }
 
     /// Settings that the sandbox does not allow are refused before any change.
@@ -443,6 +458,7 @@ fn installs_switches_and_uninstalls() {
         cluster.check_proxy_in_sandbox(node);
     }
     for node in NODES {
+        cluster.check_limits(node);
         cluster.check_watchdog_reports(node);
     }
     cluster.check_recovery_from_hang(WORKER);

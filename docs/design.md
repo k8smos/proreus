@@ -88,6 +88,7 @@ The service runs as root, because only root can read kubelet's credentials, but 
 | `InaccessiblePaths=` for `/dev` | `PrivateDevices=` keeps these directories of the host, such as shared memory and terminals |
 | `InaccessiblePaths=` for later mounts | Containers, volumes (also where CSI drivers stage them), the images that containerd unpacks in `/var/lib/containerd`, and the runtime directories of users are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container, or in the runtime directory of root, would be a way out |
 | `RestrictAddressFamilies=` | A read-only file system does not prevent connecting to a Unix socket, and systemd, D-Bus and containerd obey root there. The [watchdog](#restarting) works without an exception. Netlink is needed to list the addresses of the node |
+| `LimitCORE=0`, `WatchdogSignal=SIGKILL` | A core dump would write the private key of kubelet's certificate to the disk. By default, the watchdog ends a process with `SIGABRT`, which causes one. `LimitCORE=0` also covers crashes. If the kernel passes core dumps to a program, that program has to respect the limit, as `systemd-coredump` does |
 | `SystemCallArchitectures=` | 32-bit system calls would avoid the limit on sockets |
 | `SystemCallFilter=` | io_uring would avoid it too: it can create sockets without the system call that is limited. Proreus does not use it. The calls fail with `EPERM` instead of ending the process |
 
@@ -100,18 +101,23 @@ What remains possible:
 - **A compromised proxy can still read kubelet's credentials** and act as this node. It can read all other files of root as well. On a CP node, these include `admin.conf`, `controller-manager.conf` and the private key of the cluster CA, which give full control of the cluster. [ADR-0005](./adr/0005-sandboxed-root-with-kubelet-credentials.md#why-the-first-version-accepts-the-risk-on-cp-nodes) explains why the first version accepts this.
 - Other file systems that are mounted while Proreus runs are writable until its next start. This includes the containers of a runtime other than containerd, if it mounts them elsewhere, and the volumes of Pods if `/var/lib/kubelet/pods` or `/var/lib/kubelet/plugins` did not exist when Proreus started. A missing directory cannot be hidden.
 - It can send signals to other processes of root, and access those that have no capabilities either, such as some containers.
-- It can send datagrams to Unix sockets, see [Restarting](#restarting). Only the log and the notifications of systemd are known to listen for them. There it can write false log lines, and change what systemd knows about its own service, but not give commands.
+- It can send datagrams to Unix sockets, see [Restarting](#restarting). For systemd, these are the log and the notifications: it can write false log lines there, and change what systemd knows about its own service, but not give commands. D-Bus and containerd take commands on stream sockets only, which stay out of reach. **Datagram sockets of other programs on the node can still be reached**, and what they accept was not examined.
 
 ## Restarting
 
 Without Proreus, a node has no API access, so systemd starts it again whenever it stops, unless an administrator stopped it:
 
 - **After a crash**: 1 second later, without a limit (`StartLimitIntervalSec=0`). By default, systemd gives up after 5 starts within 10 seconds, and the node would stay cut off after the cause is gone.
-- **After a hang**: a watchdog ends Proreus when it has not reported for 30 seconds (`WatchdogSec=30`). Proreus reports every 10 seconds, so that one report may fail.
+- **After a hang**: a watchdog ends Proreus when it has not reported for 30 seconds (`WatchdogSec=30`). Proreus reports every 10 seconds, so that one report may fail. It ends a hanging process with `SIGKILL`, see [Sandbox](#sandbox).
 
 The reports come from the same task that accepts connections and checks health, so they stop when something blocks that task. A part of it that only waits forever is not noticed. They say nothing about the backends: a restart would not repair an API server, but would cut the connections that [fail-open](#choosing-backends-and-cutting-connections) keeps. Without `WATCHDOG_USEC` and `NOTIFY_SOCKET`, which systemd sets, or when `WATCHDOG_PID` names another process, Proreus does not report.
 
-systemd receives the reports on a Unix socket, but the [sandbox](#sandbox) still does not allow creating one. `RestrictAddressFamilies=` limits `socket()`, but not `socketpair()`, which creates two sockets that are connected to each other. Linux lets such a datagram socket connect to another one, and the notifications of systemd use datagrams. The sockets that take commands, of systemd, D-Bus and containerd, use streams, and a stream socket from a pair cannot be connected again. Two alternatives are worse:
+A lack of file descriptors must not look like a hang, because the restart would cut all connections:
+
+- Proreus connects to the watchdog when it starts, and keeps this connection. It only opens a new one when sending fails, after closing the old one, so that it can use the same file descriptors.
+- `LimitNOFILE=65536` makes a lack unlikely. Each forwarded connection uses two, and the usual limit of 1024 would be reached at about 500 connections.
+
+systemd receives the reports on a Unix socket, but the [sandbox](#sandbox) still does not allow creating one. `RestrictAddressFamilies=` limits `socket()`, but not `socketpair()`, which creates two sockets that are connected to each other. Linux lets such a datagram socket connect to another one, and the notifications of systemd use datagrams. The sockets on which systemd, D-Bus and containerd take commands use streams, and a stream socket from a pair cannot be connected again. This says nothing about other programs, which may listen for datagrams. Two alternatives are worse:
 
 - Allowing `AF_UNIX` and hiding the sockets that take commands: a list of them is never complete, and those in the abstract namespace have no path to hide.
 - `OpenFile=`, with which systemd passes a connected socket on: it needs systemd 253.
