@@ -30,6 +30,8 @@ The command changes the following:
 | Annotation `proreus/listen` of the Node | All | Set to the listen address |
 | Role and RoleBinding `proreus` in the namespace `default` | Control plane | Created if the permission is missing: all nodes may read the list of API servers |
 
+If a step fails, these changes are undone, and a service file that existed before is put back. The Role and the RoleBinding stay, and a binary that was overwritten before the command ran is not restored.
+
 ## `proreus uninstall`
 
 It refuses to run while kube-proxy is configured to use proreus, or another program is connected to it. It keeps the configuration file, the binary, the Role and the RoleBinding.

@@ -69,6 +69,8 @@ proreus install
 
 This interrupts the connections of the node's components for a moment. They reconnect by themselves. `install` may restart one that has not reconnected yet.
 
+If the update fails, `install` puts the previous service file back and restarts the service. It cannot restore the binary that you overwrote: if the new version is the problem, download the old one again, put it in the same place and run `systemctl restart proreus`.
+
 ## Uninstall
 
 If kube-proxy or Cilium use proreus, switch them back first. Then, on every node:

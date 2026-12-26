@@ -77,10 +77,14 @@ impl Cluster {
             Err(_) if cfg!(target_os = "linux") => env!("CARGO_BIN_EXE_proreus").into(),
             Err(_) => panic!("set PROREUS_BIN to the path of a Linux binary"),
         };
-        let target = format!("{node}:/usr/local/bin/proreus");
+        self.copy(&binary, node, "/usr/local/bin/proreus");
+    }
+
+    fn copy(&self, file: &str, node: &str, path: &str) {
+        let target = format!("{node}:{path}");
         let mut copy = Command::new(&self.runtime);
-        let status = copy.args(["cp", &binary, &target]).status().unwrap();
-        assert!(status.success(), "cannot copy {binary}");
+        let status = copy.args(["cp", file, &target]).status().unwrap();
+        assert!(status.success(), "cannot copy {file}");
     }
 
     fn try_run(&self, node: &str, script: &str) -> Output {
@@ -146,6 +150,8 @@ impl Cluster {
             "/dev/pts",
             "/dev/shm",
             "/run/containerd",
+            "/run/user",
+            "/var/lib/kubelet/plugins",
             "/var/lib/kubelet/pods",
         ] {
             let error = self.refused(node, &format!("{IN_SANDBOX} ls {dir}"));
@@ -157,6 +163,57 @@ impl Cluster {
             self.run(node, sockets).trim(),
             "AF_INET AF_INET6 AF_NETLINK"
         );
+        self.check_io_uring(node);
+    }
+
+    /// io_uring can create Unix sockets without the system call that
+    /// `RestrictAddressFamilies=` filters.
+    fn check_io_uring(&self, node: &str) {
+        const PROBE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/io_uring.pl");
+        self.copy(PROBE, node, "/root/io_uring.pl");
+        // Otherwise the test would prove nothing.
+        let outside = self.run(node, "perl /root/io_uring.pl");
+        assert!(outside.contains("io_uring_setup: allowed"), "{outside}");
+        assert!(!outside.contains("not permitted"), "{outside}");
+
+        let inside = self.run(
+            node,
+            "cd /etc/systemd/system
+            sed -e 's|^ExecStart=.*|ExecStart=/usr/bin/perl /root/io_uring.pl|' \
+                -e 's/^Restart=.*/Type=oneshot/' proreus.service > probe.service
+            systemctl daemon-reload && systemctl start probe
+            rm probe.service && systemctl daemon-reload
+            journalctl --sync && journalctl --unit probe --output cat",
+        );
+        for call in ["io_uring_setup", "io_uring_enter", "io_uring_register"] {
+            let denied = format!("{call}: Operation not permitted");
+            assert!(inside.contains(&denied), "{node}: {inside}");
+        }
+    }
+
+    /// Updates a service that only works without the sandbox: it listens on a port
+    /// that needs a capability.
+    fn check_failed_update(&self, node: &str) {
+        const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
+        const LISTENS: &str = "ss -Hltnp 'sport = :443' | grep --count proreus";
+        self.run(
+            node,
+            "sysctl --write net.ipv4.ip_unprivileged_port_start=1024
+            echo 'listen = \"127.0.0.1:443\"' >> /etc/proreus/config.toml
+            printf '[Service]\nExecStart=/usr/local/bin/proreus\nStateDirectory=proreus\n' \
+                > /etc/systemd/system/proreus.service
+            systemctl daemon-reload && systemctl start proreus",
+        );
+        self.wait_for(node, LISTENS, "1");
+        let service = self.run(node, SERVICE);
+
+        let error = self.refused(node, "proreus install");
+        assert!(error.contains("failed and was undone"), "{error}");
+        assert!(error.contains("binary was not restored"), "{error}");
+        assert_eq!(self.run(node, SERVICE), service);
+        let reload = "systemctl show --property NeedDaemonReload --value proreus";
+        assert_eq!(self.run(node, reload).trim(), "no");
+        assert_eq!(self.run(node, LISTENS).trim(), "1");
     }
 
     /// Checks what the sandbox could break without stopping the proxy.
@@ -259,5 +316,6 @@ fn installs_switches_and_uninstalls() {
         assert_eq!(cluster.run(node, KUBELET_CONF), kubelet_conf);
         cluster.refused(node, "systemctl is-active proreus");
     }
+    cluster.check_failed_update(WORKER);
     cluster.wait_for(CONTROL_PLANE, READY_NODES, "2");
 }

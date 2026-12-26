@@ -83,16 +83,19 @@ The service runs as root, because only root can read kubelet's credentials, but 
 | `ReadOnlyPaths=/` | Only the state directory `/var/lib/proreus` stays writable. `ProtectSystem=strict` is not enough: it leaves `/root` and `/home` writable |
 | `PrivateDevices=` | Root could otherwise write to the disks without any capability |
 | `InaccessiblePaths=` for `/dev` | `PrivateDevices=` keeps these directories of the host, such as shared memory and terminals |
-| `InaccessiblePaths=` for containers | Containers and volumes are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container would be a way out |
+| `InaccessiblePaths=` for later mounts | Containers, volumes (also where CSI drivers stage them) and the runtime directories of users are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container, or in the runtime directory of root, would be a way out |
 | `RestrictAddressFamilies=` | A read-only file system does not prevent connecting to a Unix socket, and systemd and containerd obey root there. Netlink is needed to list the addresses of the node |
 | `SystemCallArchitectures=` | 32-bit system calls would avoid the limit on sockets |
+| `SystemCallFilter=` | io_uring would avoid it too: it can create sockets without the system call that is limited. Proreus does not use it. The calls fail with `EPERM` instead of ending the process |
 
 All options exist in systemd 249. An older version ignores the ones that it does not know.
+
+`MountFlags=private` would keep all later mounts out, but also the unmounts: Proreus would hold on to disks that the host has unmounted, until its next start.
 
 What remains possible:
 
 - **A compromised proxy can still read kubelet's credentials** and act as this node. It can read all other files of root as well. On a CP node, these include `admin.conf`, `controller-manager.conf` and the private key of the cluster CA, which give full control of the cluster. [ADR-0005](./adr/0005-sandboxed-root-with-kubelet-credentials.md#why-the-first-version-accepts-the-risk-on-cp-nodes) explains why the first version accepts this.
-- Other file systems that are mounted while Proreus runs are writable until its next start. This includes the containers of a runtime other than containerd, if it mounts them elsewhere, and the volumes of Pods if `/var/lib/kubelet/pods` did not exist when Proreus started.
+- Other file systems that are mounted while Proreus runs are writable until its next start. This includes the containers of a runtime other than containerd, if it mounts them elsewhere, and the volumes of Pods if `/var/lib/kubelet/pods` or `/var/lib/kubelet/plugins` did not exist when Proreus started. A missing directory cannot be hidden.
 - It can send signals to other processes of root, and access those that have no capabilities either, such as some containers.
 
 ## Health check
@@ -215,7 +218,7 @@ Proreus is a single binary. It is not copied: the service runs it from where it 
 
 "Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because a node [stays `Ready`](results.md#tests-of-the-architecture-with-local-apiserver-lb) when kubelet bypasses Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
 
-If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
+If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. If the service existed before, its previous service file is written back and the service is restarted and checked, before the components are restarted. The binary is not restored: the administrator replaced it before running `install`, which never sees the old one. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
 
 Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions and the annotation, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
 

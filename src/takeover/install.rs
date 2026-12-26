@@ -38,7 +38,7 @@ const READY_LIMIT: Duration = Duration::from_secs(120);
 ///
 /// Running it again continues an interrupted installation, or restarts the
 /// service with this binary. If a step fails, everything that this run changed
-/// is restored.
+/// is restored. That does not include the binary, which was replaced before.
 pub async fn install(seeds: &[String]) -> Result<()> {
     let mut undo = Undo::default();
     let Err(error) = try_install(seeds, &mut undo).await else {
@@ -85,7 +85,13 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
             .with_context(|| format!("{} is not free", config.listen))?;
     }
     let binary = std::env::current_exe()?;
-    undo.service = !Path::new(UNIT).exists();
+    undo.service = Some(match read_if_exists(Path::new(UNIT))? {
+        Some(text) => ServiceChange::Replaced {
+            text,
+            local: local.clone(),
+        },
+        None => ServiceChange::Created,
+    });
     create(Path::new(UNIT), &unit(&binary)?)?;
     node_client::systemctl(&["daemon-reload"])?;
     node_client::systemctl(&["enable", "--quiet", "proreus"])?;
@@ -153,9 +159,18 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
 #[derive(Default)]
 struct Undo {
     config: bool,
-    service: bool,
+    service: Option<ServiceChange>,
     was_ready: bool,
     node_clients: Vec<(NodeClient, Address)>,
+}
+
+enum ServiceChange {
+    Created,
+    /// Holds the previous service file.
+    Replaced {
+        text: String,
+        local: Address,
+    },
 }
 
 impl Undo {
@@ -166,13 +181,22 @@ impl Undo {
             kubeconfig::write(&node_client.kubeconfig(), original)?;
         }
         let mut failed = Vec::new();
+        // Before the restarts: node clients of an earlier run already depend on it.
+        if let Some(ServiceChange::Replaced { text, local }) = &self.service {
+            if let Err(error) = restore_service(text, local).await {
+                eprintln!("proreus did not recover yet: {error:#}");
+                failed.push("proreus");
+            }
+            eprintln!("The proreus binary was not restored. If you replaced it, put the");
+            eprintln!("previous version back and run `systemctl restart proreus`.");
+        }
         for (node_client, original) in self.node_clients.iter().rev() {
             if let Err(error) = restore(*node_client, original, self.was_ready).await {
                 eprintln!("{} did not recover yet: {error:#}", node_client.process());
                 failed.push(node_client.process());
             }
         }
-        if self.service {
+        if matches!(self.service, Some(ServiceChange::Created)) {
             remove_service()?;
             remove_dir(Path::new(STATE))?;
         } else {
@@ -272,6 +296,15 @@ async fn restore(node_client: NodeClient, original: &Address, was_ready: bool) -
     Ok(())
 }
 
+/// Puts the previous service file back, and checks that the service works with it.
+async fn restore_service(text: &str, local: &Address) -> Result<()> {
+    create(Path::new(UNIT), text)?;
+    node_client::systemctl(&["daemon-reload"])?;
+    node_client::systemctl(&["restart", "proreus"])?;
+    wait_for_api(&NodeClient::Kubelet.kubeconfig(), local).await?;
+    Ok(())
+}
+
 fn remove_service() -> Result<()> {
     node_client::systemctl(&["disable", "--quiet", "--now", "proreus"])?;
     fs::remove_file(UNIT).with_context(|| format!("removing {UNIT}"))?;
@@ -297,9 +330,16 @@ fn original_path(node_client: NodeClient) -> PathBuf {
 /// proreus has no record of that, and gets the cluster endpoint.
 async fn original(node_client: NodeClient, local: &Address) -> Result<Address> {
     let path = original_path(node_client);
-    match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => cluster::cluster_endpoint(local).await,
+    match read_if_exists(&path)? {
+        Some(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
+        None => cluster::cluster_endpoint(local).await,
+    }
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
 }
