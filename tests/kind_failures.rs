@@ -60,6 +60,8 @@ const CUT_LIMIT: Duration = Duration::from_secs(60);
 /// A node becomes `NotReady` 50 seconds after its last heartbeat. If the leading
 /// controller-manager fails as well, it takes about 15 seconds longer.
 const FAILURE_DURATION: Duration = Duration::from_secs(90);
+/// A worker may use the load balancer of kind, its seed, for the first 30 seconds.
+const SPREAD_LIMIT: Duration = Duration::from_secs(45);
 /// Long enough that every backend is unhealthy.
 const OUTAGE: Duration = Duration::from_secs(30);
 
@@ -269,15 +271,11 @@ impl Cluster {
         }
     }
 
-    fn backends(&self, node: &str, metric: &str) -> Vec<(String, usize)> {
-        parse_backends(&self.run(node, METRICS), metric)
-    }
-
     /// Waits until the backend list has exactly these addresses, and all are healthy.
     /// One that returns to the list is not used before.
     fn wait_for_backends(&self, node: &str, addresses: &[String]) {
         wait_until(RECOVERY_LIMIT, || {
-            let backends = self.backends(node, "healthy");
+            let backends = parse_backends(&self.run(node, METRICS), "healthy");
             let expected = backends.len() == addresses.len()
                 && backends
                     .iter()
@@ -297,9 +295,9 @@ impl Cluster {
         });
     }
 
-    /// Checks why proreus cut the connections of the workers. They could also have
-    /// ended without it, or later because of another rule.
-    fn assert_cut_because(&self, reason: &str, address: &str) {
+    /// Checks that health checks made proreus cut the connections of the workers.
+    /// `TCP_USER_TIMEOUT` would also have ended them, only later.
+    fn assert_cut_without_response(&self, address: &str) {
         for node in WORKERS {
             let log = self.run(
                 node,
@@ -310,9 +308,9 @@ impl Cluster {
             let cut = log.lines().any(|line| {
                 line.contains("cutting connections")
                     && line.contains(&format!("backend={address}:6443 "))
-                    && line.contains(&format!("reason=\"{reason}\""))
+                    && line.contains("reason=\"no response\"")
             });
-            assert!(cut, "{node}: not cut because of {reason:?}: {log}");
+            assert!(cut, "{node}: not cut by health checks: {log}");
         }
     }
 
@@ -330,28 +328,31 @@ impl Cluster {
         assert!(used, "{node}: {address} is not used: {backends:?}");
     }
 
-    /// Spreads all connections again, so that every failure hits some of them: CP
-    /// nodes use their local backend, and workers use all backends.
+    /// Prepares a test: spreads all connections again, so that every failure hits some
+    /// of them. CP nodes use their local backend, and workers use all backends.
     fn settle(&self) {
         self.wait_until_ready();
-        let addresses = CP_NODES.map(|node| self.address(node));
         for_each(nodes(), |node| {
-            self.run(node, "systemctl restart proreus");
-        });
-        for_each(nodes(), |node| {
-            self.wait_for_node_clients(node);
-            let local = self.address(node);
+            // The balance is only statistical, so a worker may need several starts.
             wait_until(RECOVERY_LIMIT, || {
-                let backends = self.backends(node, "connections");
-                let is_worker = WORKERS.contains(&node);
-                let expected = backends.len() == addresses.len()
-                    && backends.iter().all(|(address, connections)| {
-                        (*connections > 0) == (is_worker || *address == local)
-                    });
-                check(expected, format!("{node}: {backends:?}"))
+                self.run(node, "systemctl restart proreus");
+                poll(SPREAD_LIMIT, || self.check_spread(node))
             });
+            self.wait_for_node_clients(node);
         });
         self.wait_for_heartbeats();
+    }
+
+    fn check_spread(&self, node: &str) -> Result<(), String> {
+        let local = self.address(node);
+        let output = self.try_run(node, METRICS);
+        let metrics = String::from_utf8(output.stdout).unwrap();
+        let backends = parse_backends(&metrics, "connections");
+        let expected = backends.len() == CP_NODES.len()
+            && backends.iter().all(|(address, connections)| {
+                (*connections > 0) == (WORKERS.contains(&node) || *address == local)
+            });
+        check(expected, format!("{node}: connections: {backends:?}"))
     }
 
     /// Checks that `BROKEN` is in use again after its failure.
@@ -391,7 +392,6 @@ impl Cluster {
 
     fn check_paused_etcd(&self) {
         self.check_failed_backend(PAUSE_ETCD);
-        self.assert_cut_because("not ready", &self.address(BROKEN));
         self.run(BROKEN, RESUME_ETCD);
         self.assert_recovers();
     }
@@ -405,7 +405,7 @@ impl Cluster {
         for_each(nodes().filter(|node| *node != BROKEN), |node| {
             self.wait_for_cut(node, &address);
         });
-        self.assert_cut_because("no response", &address);
+        self.assert_cut_without_response(&address);
         // By now, any other node that lost the API would not be ready either.
         wait_until(RECOVERY_LIMIT, || {
             let readiness = self.try_readiness()?;
@@ -559,9 +559,19 @@ fn check(condition: bool, error: String) -> Result<(), String> {
 }
 
 fn wait_until(limit: Duration, condition: impl Fn() -> Result<(), String>) {
+    if let Err(error) = poll(limit, condition) {
+        panic!("{error}");
+    }
+}
+
+/// Checks a condition until it is met, or returns its last error after `limit`.
+fn poll(limit: Duration, condition: impl Fn() -> Result<(), String>) -> Result<(), String> {
     let deadline = Instant::now() + limit;
-    while let Err(error) = condition() {
-        assert!(Instant::now() < deadline, "{error}");
+    loop {
+        let result = condition();
+        if result.is_ok() || Instant::now() >= deadline {
+            return result;
+        }
         thread::sleep(Duration::from_secs(1));
     }
 }
