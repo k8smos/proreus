@@ -499,7 +499,8 @@ impl Cluster {
         self.check_refused_while_switched();
     }
 
-    /// An upgrade only keeps the switch with the patch. `enable` repairs what is missing.
+    /// An upgrade only keeps the switch with the patch. Both `enable` and the
+    /// patch repair a reset.
     fn check_upgrades(&self, original: &OriginalKubeProxy) {
         let run = |script: &str| self.run(CONTROL_PLANE, script);
         self.upgrade_kube_proxy(WITH_PATCH);
@@ -514,6 +515,10 @@ impl Cluster {
         self.wait_for_kube_proxy_at(&original.address);
         assert_eq!(run(SWITCHED_MARK), "true");
         self.check_refused_while_switched();
+        self.upgrade_kube_proxy(WITH_PATCH);
+        self.assert_switched(original);
+
+        self.upgrade_kube_proxy("");
         run("proreus enable kube-proxy");
         self.assert_switched(original);
     }

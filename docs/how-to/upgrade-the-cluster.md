@@ -29,6 +29,12 @@ proreus enable kube-proxy
 
 This is safe to repeat. If the switch was kept, it changes nothing.
 
+With kubeadm 1.37 or later and the patch on this node, kubeadm can repair it as well:
+
+```bash
+kubeadm upgrade node phase addon kube-proxy --patches /etc/kubernetes/patches
+```
+
 ## Other components
 
 With Cilium instead of kube-proxy, nothing else is needed.
