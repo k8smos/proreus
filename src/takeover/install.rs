@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +31,9 @@ const STATE: &str = "/var/lib/proreus";
 /// Holds one file per node client: where its kubeconfig pointed before the takeover.
 const ORIGINALS: &str = "/var/lib/proreus/original";
 
+/// Lower ports need the capability `CAP_NET_BIND_SERVICE`.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
 const START_LIMIT: Duration = Duration::from_secs(30);
 const READY_LIMIT: Duration = Duration::from_secs(120);
 
@@ -38,7 +41,7 @@ const READY_LIMIT: Duration = Duration::from_secs(120);
 ///
 /// Running it again continues an interrupted installation, or restarts the
 /// service with this binary. If a step fails, everything that this run changed
-/// is restored.
+/// is restored. That does not include the binary, which was replaced before.
 pub async fn install(seeds: &[String]) -> Result<()> {
     let mut undo = Undo::default();
     let Err(error) = try_install(seeds, &mut undo).await else {
@@ -65,8 +68,8 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
 
     if !Path::new(CONFIG).exists() {
         let text = new_config(seeds, &kubeconfig::read(&kubelet)?)?;
-        create(Path::new(CONFIG), &text)?;
         undo.config = true;
+        create(Path::new(CONFIG), &text)?;
     } else if !seeds.is_empty() {
         bail!("{CONFIG} already exists: change the seeds there");
     }
@@ -75,6 +78,7 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
         config.listen.is_ipv4(),
         "the installer only supports an IPv4 `listen` address"
     );
+    check_sandbox_allows(&config).with_context(|| format!("in {CONFIG}"))?;
     let local = cluster::local_endpoint(config.listen);
 
     println!("Starting the service ...");
@@ -85,7 +89,13 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
             .with_context(|| format!("{} is not free", config.listen))?;
     }
     let binary = std::env::current_exe()?;
-    undo.service = !Path::new(UNIT).exists();
+    undo.service = Some(match read_if_exists(Path::new(UNIT))? {
+        Some(text) => ServiceChange::Replaced {
+            text,
+            local: local.clone(),
+        },
+        None => ServiceChange::Created,
+    });
     create(Path::new(UNIT), &unit(&binary)?)?;
     node_client::systemctl(&["daemon-reload"])?;
     node_client::systemctl(&["enable", "--quiet", "proreus"])?;
@@ -153,37 +163,88 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
 #[derive(Default)]
 struct Undo {
     config: bool,
-    service: bool,
+    service: Option<ServiceChange>,
     was_ready: bool,
     node_clients: Vec<(NodeClient, Address)>,
 }
 
+enum ServiceChange {
+    Created,
+    /// Holds the previous service file.
+    Replaced {
+        text: String,
+        local: Address,
+    },
+}
+
 impl Undo {
-    /// Restores as much as possible, and reports what did not work.
+    /// Restores as much as possible: a step that fails does not stop the others.
+    /// Reports all failures together.
     async fn run(self) -> Result<()> {
+        let mut failures = Failures::default();
         // All files first: a node client that keeps crashing then recovers on its own.
+        // Those that fail are tried again, and reported, below.
         for (node_client, original) in &self.node_clients {
-            kubeconfig::write(&node_client.kubeconfig(), original)?;
+            let _ = restore_address(*node_client, original);
         }
-        let mut failed = Vec::new();
+        // Before the restarts: node clients of an earlier run already depend on it.
+        if let Some(ServiceChange::Replaced { text, local }) = &self.service {
+            restore_service(text, local, &mut failures).await;
+            eprintln!("The proreus binary was not restored. If you replaced it, put the");
+            eprintln!("previous version back and run `systemctl restart proreus`.");
+        }
+        let mut all_restored = true;
         for (node_client, original) in self.node_clients.iter().rev() {
-            if let Err(error) = restore(*node_client, original, self.was_ready).await {
-                eprintln!("{} did not recover yet: {error:#}", node_client.process());
-                failed.push(node_client.process());
+            let process = node_client.process();
+            let restored = restore(*node_client, original, self.was_ready).await;
+            failures.check(process, restored);
+            if points_at(*node_client, original) {
+                let record = remove_file(&original_path(*node_client));
+                failures.check("the record of the original address", record);
+            } else {
+                all_restored = false;
             }
         }
-        if self.service {
-            remove_service()?;
-            remove_dir(Path::new(STATE))?;
-        } else {
-            for (node_client, _) in &self.node_clients {
-                fs::remove_file(original_path(*node_client))?;
-            }
+        let created = matches!(self.service, Some(ServiceChange::Created));
+        if created && !all_restored {
+            failures.add(
+                "the service was kept, because a node client still uses it: \
+                run `proreus uninstall` once the cause is gone"
+                    .into(),
+            );
+            return failures.into_result();
+        }
+        if created {
+            let disabled = node_client::systemctl(&["disable", "--quiet", "--now", "proreus"]);
+            failures.check("the service", disabled);
+            failures.check("the service file", remove_file(Path::new(UNIT)));
+            failures.check("the service", node_client::systemctl(&["daemon-reload"]));
+            failures.check("the state directory", remove_dir(Path::new(STATE)));
         }
         if self.config {
-            fs::remove_file(CONFIG)?;
+            failures.check("the configuration", remove_file(Path::new(CONFIG)));
         }
-        ensure!(failed.is_empty(), "check {}", failed.join(" and "));
+        failures.into_result()
+    }
+}
+
+/// Collects what failed, so that the remaining steps still run.
+#[derive(Default)]
+struct Failures(Vec<String>);
+
+impl Failures {
+    fn check(&mut self, what: &str, result: Result<()>) {
+        if let Err(error) = result {
+            self.add(format!("{what}: {error:#}"));
+        }
+    }
+
+    fn add(&mut self, failure: String) {
+        self.0.push(failure);
+    }
+
+    fn into_result(self) -> Result<()> {
+        ensure!(self.0.is_empty(), "\n- {}", self.0.join("\n- "));
         Ok(())
     }
 }
@@ -263,7 +324,7 @@ pub async fn uninstall() -> Result<()> {
 
 async fn restore(node_client: NodeClient, original: &Address, was_ready: bool) -> Result<()> {
     let path = node_client.kubeconfig();
-    kubeconfig::write(&path, original)?;
+    restore_address(node_client, original)?;
     let servers: Vec<SocketAddr> = net::lookup_host(original.host_and_port()?).await?.collect();
     node_client.restart(&servers).await?;
     if node_client == NodeClient::Kubelet {
@@ -272,10 +333,41 @@ async fn restore(node_client: NodeClient, original: &Address, was_ready: bool) -
     Ok(())
 }
 
+fn restore_address(node_client: NodeClient, original: &Address) -> Result<()> {
+    if points_at(node_client, original) {
+        return Ok(());
+    }
+    kubeconfig::write(&node_client.kubeconfig(), original)
+}
+
+fn points_at(node_client: NodeClient, address: &Address) -> bool {
+    kubeconfig::read(&node_client.kubeconfig()).is_ok_and(|current| current == *address)
+}
+
+/// Puts the previous service file back, and checks that the service works with it.
+async fn restore_service(text: &str, local: &Address, failures: &mut Failures) {
+    failures.check("the service file", create(Path::new(UNIT), text));
+    for arguments in [&["daemon-reload"][..], &["restart", "proreus"]] {
+        failures.check("the service", node_client::systemctl(arguments));
+    }
+    let works = wait_for_api(&NodeClient::Kubelet.kubeconfig(), local).await;
+    failures.check("the service", works.map(drop));
+}
+
+/// Stops at the first failure, so that `uninstall` can be run again.
 fn remove_service() -> Result<()> {
     node_client::systemctl(&["disable", "--quiet", "--now", "proreus"])?;
-    fs::remove_file(UNIT).with_context(|| format!("removing {UNIT}"))?;
+    remove_file(Path::new(UNIT))?;
     node_client::systemctl(&["daemon-reload"])
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn remove_dir(path: &Path) -> Result<()> {
@@ -297,9 +389,16 @@ fn original_path(node_client: NodeClient) -> PathBuf {
 /// proreus has no record of that, and gets the cluster endpoint.
 async fn original(node_client: NodeClient, local: &Address) -> Result<Address> {
     let path = original_path(node_client);
-    match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => cluster::cluster_endpoint(local).await,
+    match read_if_exists(&path)? {
+        Some(text) => toml::from_str(&text).with_context(|| format!("in {}", path.display())),
+        None => cluster::cluster_endpoint(local).await,
+    }
+}
+
+fn read_if_exists(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
 }
@@ -318,6 +417,30 @@ fn new_config(seeds: &[String], kubelet: &Address) -> Result<String> {
         "kubelet already uses the local endpoint: name the API servers with --seed"
     );
     Ok(text)
+}
+
+/// The proxy would only log a warning for some of these, or not start at all.
+fn check_sandbox_allows(config: &Config) -> Result<()> {
+    let listen = [
+        ("listen", Some(config.listen)),
+        ("metrics_listen", config.metrics_listen),
+    ];
+    for (key, address) in listen {
+        ensure!(
+            address.is_none_or(|address| address.port() >= FIRST_UNPRIVILEGED_PORT),
+            "`{key}` must use port {FIRST_UNPRIVILEGED_PORT} or higher: \
+            the service has no capabilities, and lower ports need one"
+        );
+    }
+    let below_state = config.saved_list.strip_prefix(STATE).is_ok_and(|rest| {
+        let mut parts = rest.components().peekable();
+        parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+    });
+    ensure!(
+        below_state,
+        "`saved_list` must be below {STATE}: the service cannot write anywhere else"
+    );
+    Ok(())
 }
 
 fn unit(binary: &Path) -> Result<String> {
@@ -508,6 +631,36 @@ mod tests {
             assert!(new_config(&[], &kubelet).is_err());
             assert!(new_config(&["10.0.0.1".into()], &kubelet).is_ok());
         }
+    }
+
+    #[test]
+    fn refuses_settings_that_the_sandbox_does_not_allow() {
+        for (setting, expected) in [
+            ("", true),
+            ("listen = '127.0.0.1:1024'", true),
+            ("listen = '127.0.0.1:1023'", false),
+            ("metrics_listen = '0.0.0.0:9100'", true),
+            ("metrics_listen = '0.0.0.0:80'", false),
+            ("saved_list = '/var/lib/proreus/a/b'", true),
+            ("saved_list = '/var/lib/proreus'", false),
+            ("saved_list = '/var/lib/proreus-old/backends'", false),
+            ("saved_list = '/var/lib/proreus/../backends'", false),
+            ("saved_list = 'backends'", false),
+        ] {
+            let config = Config::parse(&format!("seeds = ['a']\n{setting}")).unwrap();
+            assert_eq!(check_sandbox_allows(&config).is_ok(), expected, "{setting}");
+        }
+    }
+
+    #[test]
+    fn reports_all_failures_together() {
+        let mut failures = Failures::default();
+        failures.check("first", Err(anyhow::anyhow!("broken")));
+        failures.check("second", Ok(()));
+        failures.check("third", Err(anyhow::anyhow!("gone")));
+        let error = failures.into_result().unwrap_err().to_string();
+        assert_eq!(error, "\n- first: broken\n- third: gone");
+        assert!(Failures::default().into_result().is_ok());
     }
 
     #[test]

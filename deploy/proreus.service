@@ -1,7 +1,8 @@
 [Unit]
 Description=Node-local proxy for the Kubernetes API servers
 Wants=network-online.target
-After=network-online.target
+# containerd creates its directories, which are hidden below.
+After=network-online.target containerd.service
 Before=kubelet.service
 
 [Service]
@@ -9,6 +10,19 @@ ExecStart=/usr/local/bin/proreus
 StateDirectory=proreus
 Restart=always
 RestartSec=1
+
+# The sandbox, see docs/design.md. Only use options that exist in systemd 249.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ReadOnlyPaths=/
+PrivateDevices=yes
+InaccessiblePaths=-/dev/hugepages -/dev/mqueue -/dev/pts -/dev/shm
+InaccessiblePaths=-/run/containerd -/run/user -/var/lib/containerd
+InaccessiblePaths=-/var/lib/kubelet/plugins -/var/lib/kubelet/pods
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
