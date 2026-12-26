@@ -17,7 +17,7 @@ use crate::config::{CONFIG, Config};
 use crate::takeover::failures::Failures;
 use crate::takeover::kubeconfig::{self, Address};
 use crate::takeover::node_client::{self, NodeClient};
-use crate::takeover::policy::Step;
+use crate::takeover::policy::{Dependents, Step};
 use crate::takeover::{cluster, kube_proxy, original, policy};
 
 pub const START_LIMIT: Duration = Duration::from_secs(30);
@@ -121,11 +121,7 @@ pub async fn take_over_node(listen: SocketAddr, taken_over: &mut TakenOver) -> R
 
     let node_clients = NodeClient::on_this_node();
     for node_client in &node_clients {
-        ensure!(
-            node_client.is_running(),
-            "{} is not running",
-            node_client.process()
-        );
+        node_client.wait_until_running().await?;
         cluster::user_name(&node_client.kubeconfig(), &local)
             .await
             .with_context(|| {
@@ -257,33 +253,38 @@ async fn originals_to_restore(
     Ok(originals)
 }
 
-/// The names of the node clients on this node that depend on the local endpoint.
-/// Those that proreus takes over also count if they cannot be checked.
-pub async fn dependents(listen: SocketAddr) -> Vec<String> {
-    let depends = |node_client: &NodeClient| {
-        kubeconfig::read(&node_client.kubeconfig()).map_or(true, |address| address.uses(listen))
-            || node_client.is_connected(listen).unwrap_or(true)
-    };
-    let mut names: Vec<String> = NodeClient::on_this_node()
-        .into_iter()
-        .filter(depends)
-        .map(|node_client| node_client.process().into())
-        .collect();
-    names.extend(node_client::other_clients(listen).unwrap_or_default());
-    if !names.iter().any(|name| name == kube_proxy::NAME) && kube_proxy_uses(listen).await {
-        names.push(kube_proxy::NAME.into());
+/// Finds out which node clients on this node depend on the local endpoint.
+pub async fn dependents(listen: SocketAddr) -> Dependents {
+    let mut dependents = Dependents::default();
+    for node_client in NodeClient::on_this_node() {
+        let address = kubeconfig::read(&node_client.kubeconfig()).ok();
+        let configured = address.map(|address| address.uses(listen));
+        let connected = node_client.is_connected(listen).ok();
+        dependents.add(node_client.process(), configured, connected);
     }
-    names
+
+    let others = node_client::other_clients(listen).ok();
+    let is_kube_proxy = |name: &String| name == kube_proxy::NAME;
+    let connected = others.as_ref().map(|names| names.iter().any(is_kube_proxy));
+    dependents.add(kube_proxy::NAME, kube_proxy_uses(listen).await, connected);
+    match others {
+        Some(names) => {
+            for name in names.iter().filter(|name| !is_kube_proxy(name)) {
+                dependents.add(name, None, Some(true));
+            }
+        }
+        None => dependents.add("other programs", None, None),
+    }
+    dependents
 }
 
-/// Whether kube-proxy is configured to use the local endpoint, even if it is not connected.
-async fn kube_proxy_uses(listen: SocketAddr) -> bool {
+/// Whether kube-proxy is configured to use the local endpoint. `None` if the
+/// cluster does not tell.
+async fn kube_proxy_uses(listen: SocketAddr) -> Option<bool> {
     let kubelet = NodeClient::Kubelet.kubeconfig();
-    let Ok(address) = kubeconfig::read(&kubelet) else {
-        return false;
-    };
-    let kube_proxy = kube_proxy::address(&kubelet, &address).await;
-    kube_proxy.is_ok_and(|address| address.is_some_and(|address| address.uses(listen)))
+    let address = kubeconfig::read(&kubelet).ok()?;
+    let kube_proxy = kube_proxy::address(&kubelet, &address).await.ok()?;
+    Some(kube_proxy.is_some_and(|address| address.uses(listen)))
 }
 
 async fn restore_node_client(

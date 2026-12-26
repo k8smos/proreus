@@ -17,7 +17,7 @@ use crate::takeover::failures::Failures;
 use crate::takeover::kubeconfig::{self, Address};
 use crate::takeover::node::{START_LIMIT, TakenOver};
 use crate::takeover::node_client::{self, NodeClient};
-use crate::takeover::policy::ServiceStep;
+use crate::takeover::policy::{Dependents, ServiceStep};
 use crate::takeover::{cluster, files, node, policy};
 
 const UNIT: &str = "/etc/systemd/system/proreus.service";
@@ -146,14 +146,11 @@ impl Undo {
         self.taken_over.restore_addresses();
         if let Some(service) = &self.service
             && service.state.exists
+            && service.state.started
         {
-            service.restore_file(&mut failures);
             // Before the restarts: node clients of an earlier run already depend on it.
-            if service.state.started {
-                service.restart(&mut failures).await;
-            }
-            eprintln!("The proreus binary was not restored. If you replaced it, put the");
-            eprintln!("previous version back and run `systemctl restart proreus`.");
+            service.restore_file(&mut failures);
+            service.restart(&mut failures).await;
         }
         self.taken_over.restore(&mut failures).await;
 
@@ -162,15 +159,16 @@ impl Undo {
             let ServiceState {
                 exists, started, ..
             } = service.state;
-            match policy::service_step(exists, started, !dependents.is_empty()) {
+            match policy::service_step(exists, started, dependents.need_service()) {
                 ServiceStep::Nothing => {}
                 ServiceStep::Keep => {
-                    service.keep(&dependents, &mut failures).await;
+                    keep_new_service(&dependents, &mut failures);
                     return failures.into_result();
                 }
                 ServiceStep::Stop => {
                     let stopped = node_client::systemctl(&["stop", "proreus"]);
                     failures.check("the service", stopped);
+                    service.restore_file(&mut failures);
                 }
                 ServiceStep::Remove => remove_new_service(&mut failures),
             }
@@ -199,6 +197,8 @@ impl PreviousService {
             let enabled = node_client::systemctl(&["enable", "--quiet", "proreus"]);
             failures.check("the service", enabled);
         }
+        eprintln!("The proreus binary was not restored. If you replaced it, put the");
+        eprintln!("previous version back and run `systemctl restart proreus`.");
     }
 
     /// Restarts the service, and checks that it works.
@@ -209,21 +209,19 @@ impl PreviousService {
         let works = node::wait_for_api(&NodeClient::Kubelet.kubeconfig(), &local).await;
         failures.check("the service", works.map(drop));
     }
+}
 
-    /// Keeps a service that did not run before, also after the next boot.
-    async fn keep(&self, dependents: &[String], failures: &mut Failures) {
-        let enabled = node_client::systemctl(&["enable", "--quiet", "proreus"]);
-        failures.check("the service", enabled);
-        if self.state.exists {
-            self.restart(failures).await;
-        }
-        failures.add(format!(
-            "the service was kept, because {} still needs it. \
-            Once the cause is gone, run `proreus install` again. Or run `proreus uninstall`, \
-            after switching back kube-proxy and other programs that use proreus",
-            dependents.join(", ")
-        ));
-    }
+/// Keeps the service as this run installed it, also after the next boot. The
+/// previous one did not run, so it may not work.
+fn keep_new_service(dependents: &Dependents, failures: &mut Failures) {
+    // This does not restart a service that is running.
+    let kept = node_client::systemctl(&["enable", "--quiet", "--now", "proreus"]);
+    failures.check("the service", kept);
+    failures.add(format!(
+        "the service was kept, because {dependents}. \
+        Once the cause is gone, run `proreus install` again. Or run `proreus uninstall`, \
+        after switching back kube-proxy and other programs that use proreus"
+    ));
 }
 
 fn remove_new_service(failures: &mut Failures) {

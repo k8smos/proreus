@@ -58,8 +58,15 @@ impl NodeClient {
         }
     }
 
-    pub fn is_running(self) -> bool {
-        !self.pids().is_empty()
+    /// Waits for a node client that has not started yet, such as just after joining.
+    pub async fn wait_until_running(self) -> Result<()> {
+        ensure!(
+            wait_until(RESTART_LIMIT, || !self.pids().is_empty()).await,
+            "{} is not running, and did not start within {} s",
+            self.process(),
+            RESTART_LIMIT.as_secs()
+        );
+        Ok(())
     }
 
     /// Whether the node client is connected to `server` right now.
@@ -118,6 +125,19 @@ impl NodeClient {
             })
             .collect()
     }
+}
+
+/// Returns whether the condition became true in time. Checks it at least once.
+async fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    const INTERVAL: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        time::sleep(INTERVAL).await;
+    }
+    true
 }
 
 fn is_node_client(cmdline: &[u8], process: &str, argument: &str) -> bool {
@@ -230,6 +250,18 @@ pub fn run(program: &str, arguments: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waits_until_the_limit() {
+        let mut checks = 0;
+        let third_time = || {
+            checks += 1;
+            checks == 3
+        };
+        assert!(wait_until(Duration::from_secs(60), third_time).await);
+        assert!(wait_until(Duration::ZERO, || true).await);
+        assert!(!wait_until(Duration::from_millis(1), || false).await);
+    }
 
     #[test]
     fn recognizes_a_node_client() {
