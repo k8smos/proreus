@@ -7,9 +7,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proreus::config::Connection;
 use proreus::forwarding::backends::{Backends, Failure, Policy};
-use proreus::forwarding::proxy;
+use proreus::forwarding::proxy::{self, Timeouts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
@@ -54,7 +53,7 @@ async fn start_proxy(addrs: &[SocketAddr]) -> (SocketAddr, Arc<Backends>) {
     tokio::spawn(proxy::serve(
         listener,
         backends.clone(),
-        Connection::default(),
+        Timeouts::default(),
     ));
     (addr, backends)
 }

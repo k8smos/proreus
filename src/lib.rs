@@ -8,12 +8,15 @@ mod metrics;
 pub mod takeover;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{future, io};
 
 use tokio::net::TcpListener;
 
 use crate::config::Config;
+use crate::forwarding::FixedValues;
+use crate::forwarding::backends::Backends;
 use crate::takeover::Checker;
 
 /// Runs the whole proxy: forwarding, checking the takeover, and metrics. Only
@@ -24,10 +27,11 @@ use crate::takeover::Checker;
 pub async fn run(
     listener: TcpListener,
     config: Config,
+    fixed: FixedValues,
     kubeconfig_dir: &Path,
     check_interval: Duration,
 ) -> io::Result<()> {
-    let backends = forwarding::new_backends(&config);
+    let backends = Arc::new(Backends::new(fixed.policy));
     let (checker, takeover_states) = Checker::new(kubeconfig_dir, listener.local_addr()?);
     let metrics_listen = config.metrics_listen;
     let metrics = async {
@@ -40,8 +44,15 @@ pub async fn run(
             None => future::pending().await,
         }
     };
+    let forwarding = forwarding::run(
+        listener,
+        config,
+        fixed.health,
+        fixed.connection,
+        backends.clone(),
+    );
     tokio::select! {
-        result = forwarding::run(listener, config, backends.clone()) => result?,
+        result = forwarding => result?,
         () = checker.run(check_interval) => {}
         () = metrics => {}
     }

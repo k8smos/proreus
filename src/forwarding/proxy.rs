@@ -10,17 +10,34 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time;
 use tracing::{debug, warn};
 
-use crate::config::Connection;
 use crate::forwarding::backends::{Backends, Claim};
 use crate::forwarding::copy;
 
+/// The limits for connections to a backend. They are not settings.
+#[derive(Debug, Clone)]
+pub struct Timeouts {
+    /// Limit for connecting, before the next backend is tried.
+    pub connect: Duration,
+    /// How long sent data may stay unacknowledged (Linux only).
+    pub tcp_user: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(2),
+            tcp_user: Duration::from_secs(30),
+        }
+    }
+}
+
 /// Accepts connections and forwards each one, forever.
-pub async fn serve(listener: TcpListener, backends: Arc<Backends>, options: Connection) {
-    let options = Arc::new(options);
+pub async fn serve(listener: TcpListener, backends: Arc<Backends>, timeouts: Timeouts) {
+    let timeouts = Arc::new(timeouts);
     loop {
         match listener.accept().await {
             Ok((client, _)) => {
-                tokio::spawn(forward(client, backends.clone(), options.clone()));
+                tokio::spawn(forward(client, backends.clone(), timeouts.clone()));
             }
             Err(error) => {
                 // Usually out of file descriptors: retrying at once would only spin.
@@ -31,8 +48,8 @@ pub async fn serve(listener: TcpListener, backends: Arc<Backends>, options: Conn
     }
 }
 
-async fn forward(mut client: TcpStream, backends: Arc<Backends>, options: Arc<Connection>) {
-    let Some((mut backend, mut claim)) = connect(&backends, &options).await else {
+async fn forward(mut client: TcpStream, backends: Arc<Backends>, timeouts: Arc<Timeouts>) {
+    let Some((mut backend, mut claim)) = connect(&backends, &timeouts).await else {
         debug!("closing a connection: no backend is reachable");
         backends.count_rejected();
         return;
@@ -49,10 +66,10 @@ async fn forward(mut client: TcpStream, backends: Arc<Backends>, options: Arc<Co
 }
 
 /// Tries each backend once, best first.
-async fn connect(backends: &Backends, options: &Connection) -> Option<(TcpStream, Claim)> {
+async fn connect(backends: &Backends, timeouts: &Timeouts) -> Option<(TcpStream, Claim)> {
     let mut tried = Vec::new();
     while let Some(claim) = backends.pick(&tried) {
-        match dial(claim.addr(), options).await {
+        match dial(claim.addr(), timeouts).await {
             Ok(stream) => return Some((stream, claim)),
             Err(error) => {
                 // Node clients retry in tight loops, and health checks already
@@ -66,15 +83,15 @@ async fn connect(backends: &Backends, options: &Connection) -> Option<(TcpStream
     None
 }
 
-async fn dial(addr: SocketAddr, options: &Connection) -> io::Result<TcpStream> {
+async fn dial(addr: SocketAddr, timeouts: &Timeouts) -> io::Result<TcpStream> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
     socket.set_nodelay(true)?;
-    set_user_timeout(&socket, options.tcp_user_timeout())?;
-    time::timeout(options.dial_timeout(), socket.connect(addr))
+    set_user_timeout(&socket, timeouts.tcp_user)?;
+    time::timeout(timeouts.connect, socket.connect(addr))
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }

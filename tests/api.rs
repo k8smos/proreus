@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use proreus::config::{self, Config};
+use proreus::config::Config;
 use proreus::forwarding::backends::{Backends, Failure, Policy};
 use proreus::forwarding::credentials::Loader;
-use proreus::forwarding::{discovery, health};
+use proreus::forwarding::{FixedValues, discovery, health, proxy};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -230,12 +230,12 @@ async fn checks_continue_after_a_backend_is_removed() {
     backends.update(&[alive], Instant::now());
 
     let (_loader, credentials) = Loader::new(cluster.path("missing"));
-    let options = config::Health {
-        interval_ms: 10,
-        timeout_ms: 50,
-        ..config::Health::default()
+    let interval = Duration::from_millis(10);
+    let times = health::Times {
+        timeout: Duration::from_millis(50),
+        ..health::Times::default()
     };
-    tokio::spawn(health::run(backends, options, credentials));
+    tokio::spawn(health::run(backends, interval, times, credentials));
     time::timeout(Duration::from_secs(5), claim.cut())
         .await
         .expect("the connection should be cut long before the grace period ends");
@@ -469,20 +469,29 @@ kubeconfig = '{}'
 saved_list = '{}'
 [health]
 interval_ms = 20
-all_unhealthy_interval_ms = 20
-timeout_ms = 200
-[connection]
-dial_timeout_ms = 200
-removed_grace_ms = {}
 ",
             kubeconfig.display(),
             saved_list.display(),
-            removed_grace.as_millis(),
         );
         let config = Config::parse(&config).unwrap();
+        let fixed = FixedValues {
+            policy: Policy {
+                removed_grace,
+                ..Policy::default()
+            },
+            health: health::Times {
+                timeout: Duration::from_millis(200),
+                ..health::Times::default()
+            },
+            connection: proxy::Timeouts {
+                connect: Duration::from_millis(200),
+                ..proxy::Timeouts::default()
+            },
+        };
         let kubeconfig_dir = cluster.path("kubernetes");
         tokio::spawn(async move {
-            proreus::run(listener, config, &kubeconfig_dir, Duration::from_secs(300)).await
+            let check_interval = Duration::from_secs(300);
+            proreus::run(listener, config, fixed, &kubeconfig_dir, check_interval).await
         });
 
         let (mut loader, credentials) = Loader::new(kubeconfig);

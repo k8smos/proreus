@@ -18,7 +18,6 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tracing::{debug, warn};
 
-use crate::config::Health;
 use crate::forwarding::backends::{Backends, Failure};
 use crate::forwarding::credentials::Credentials;
 use crate::local_endpoint::SERVER_NAME;
@@ -26,11 +25,34 @@ use crate::local_endpoint::SERVER_NAME;
 const REQUEST: &[u8] =
     b"GET /readyz HTTP/1.1\r\nHost: kubernetes\r\nUser-Agent: proreus\r\nConnection: close\r\n\r\n";
 
+/// The times of health checks that are not settings.
+#[derive(Debug, Clone)]
+pub struct Times {
+    /// Used instead of a longer interval while no known backend is healthy.
+    pub all_unhealthy_interval: Duration,
+    /// Limit for one check.
+    pub timeout: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            all_unhealthy_interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(3),
+        }
+    }
+}
+
 /// Checks every backend, forever.
 ///
 /// The TLS settings are only rebuilt when the credentials change, so that TLS
 /// sessions can be resumed between checks.
-pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Credentials) {
+pub async fn run(
+    backends: Arc<Backends>,
+    interval: Duration,
+    times: Times,
+    mut credentials: Credentials,
+) {
     let mut tls = connector(None).expect("no credentials to fail on");
     credentials.mark_changed();
     loop {
@@ -40,30 +62,30 @@ pub async fn run(backends: Arc<Backends>, options: Health, mut credentials: Cred
                 Err(error) => warn!("cannot use the credentials for health checks: {error}"),
             }
         }
-        check_all(&backends, &options, &tls).await;
-        let interval = interval_ms(&options, backends.any_healthy());
+        check_all(&backends, times.timeout, &tls).await;
+        let next = next_interval(interval, &times, backends.any_healthy());
         tokio::select! {
-            () = time::sleep(jitter(interval)) => {}
+            () = time::sleep(jitter(next)) => {}
             () = backends.backend_added() => {}
         }
     }
 }
 
 /// Checks more often while no known backend is healthy, to recover faster.
-fn interval_ms(options: &Health, any_healthy: bool) -> u64 {
+fn next_interval(interval: Duration, times: &Times, any_healthy: bool) -> Duration {
     if any_healthy {
-        options.interval_ms
+        interval
     } else {
-        options.all_unhealthy_interval_ms
+        interval.min(times.all_unhealthy_interval)
     }
 }
 
 /// Spreads the checks of many nodes: 80% to 120% of the interval.
-fn jitter(interval_ms: u64) -> Duration {
-    Duration::from_millis(interval_ms).mul_f64(0.8 + 0.4 * fastrand::f64())
+fn jitter(interval: Duration) -> Duration {
+    interval.mul_f64(0.8 + 0.4 * fastrand::f64())
 }
 
-async fn check_all(backends: &Backends, options: &Health, tls: &TlsConnector) {
+async fn check_all(backends: &Backends, limit: Duration, tls: &TlsConnector) {
     match if_addrs::get_if_addrs() {
         Ok(interfaces) => {
             backends.set_node_ips(&interfaces.iter().map(|i| i.ip()).collect::<HashSet<_>>());
@@ -71,7 +93,6 @@ async fn check_all(backends: &Backends, options: &Health, tls: &TlsConnector) {
         Err(error) => warn!("cannot list this node's addresses: {error}"),
     }
 
-    let limit = Duration::from_millis(options.timeout_ms);
     let mut checks = JoinSet::new();
     for addr in backends.addrs_to_check() {
         let tls = tls.clone();
@@ -245,6 +266,15 @@ mod tests {
         ] {
             assert_eq!(judge(answer), expected, "{answer:?}");
         }
+    }
+
+    #[test]
+    fn never_checks_less_often_while_no_backend_is_healthy() {
+        let times = Times::default();
+        let [short, one, long] = [500, 1_000, 5_000].map(Duration::from_millis);
+        assert_eq!(next_interval(long, &times, true), long);
+        assert_eq!(next_interval(long, &times, false), one);
+        assert_eq!(next_interval(short, &times, false), short);
     }
 
     #[test]
