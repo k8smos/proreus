@@ -485,7 +485,7 @@ impl Cluster {
     }
 
     /// Runs a step in a thread, so that a panic does not end the whole test.
-    fn passes(&self, step: impl Fn(&Self) + Send) -> bool {
+    fn passes(&self, step: impl Fn(&Self) + Sync) -> bool {
         let result = thread::scope(|scope| scope.spawn(|| step(self)).join());
         if result.is_err() {
             self.print_state();
