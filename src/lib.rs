@@ -47,8 +47,8 @@ pub async fn run(
     let forwarding = forwarding::run(
         listener,
         config,
-        fixed.health,
-        fixed.connection,
+        fixed.health_check_times,
+        fixed.connection_timeouts,
         backends.clone(),
     );
     tokio::select! {

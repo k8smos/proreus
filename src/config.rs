@@ -125,7 +125,6 @@ mod tests {
             ("[health]\nfailure_threshold = 3", "failure_threshold"),
             ("[health]\nsuccess_threshold = 2", "success_threshold"),
             ("[connection]\ndial_timeout_ms = 2000", "connection"),
-            ("connection.dial_timeout_ms = 2000", "connection"),
         ] {
             let error = Config::parse(&format!("seeds = ['a']\n{text}")).expect_err(text);
             let expected = format!("unknown field `{name}`");

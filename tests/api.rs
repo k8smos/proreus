@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use proreus::config::Config;
 use proreus::forwarding::backends::{Backends, Failure, Policy};
 use proreus::forwarding::credentials::Loader;
-use proreus::forwarding::{FixedValues, discovery, health, proxy};
+use proreus::forwarding::health::HealthCheckTimes;
+use proreus::forwarding::proxy::ConnectionTimeouts;
+use proreus::forwarding::{FixedValues, discovery, health};
 use rcgen::{CertificateParams, CertifiedIssuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivateKeyDer;
@@ -231,9 +233,9 @@ async fn checks_continue_after_a_backend_is_removed() {
 
     let (_loader, credentials) = Loader::new(cluster.path("missing"));
     let interval = Duration::from_millis(10);
-    let times = health::Times {
+    let times = HealthCheckTimes {
         timeout: Duration::from_millis(50),
-        ..health::Times::default()
+        ..HealthCheckTimes::default()
     };
     tokio::spawn(health::run(backends, interval, times, credentials));
     time::timeout(Duration::from_secs(5), claim.cut())
@@ -479,13 +481,13 @@ interval_ms = 20
                 removed_grace,
                 ..Policy::default()
             },
-            health: health::Times {
+            health_check_times: HealthCheckTimes {
                 timeout: Duration::from_millis(200),
-                ..health::Times::default()
+                ..HealthCheckTimes::default()
             },
-            connection: proxy::Timeouts {
+            connection_timeouts: ConnectionTimeouts {
                 connect: Duration::from_millis(200),
-                ..proxy::Timeouts::default()
+                ..ConnectionTimeouts::default()
             },
         };
         let kubeconfig_dir = cluster.path("kubernetes");

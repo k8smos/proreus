@@ -18,14 +18,16 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::forwarding::backends::{Backends, Policy};
 use crate::forwarding::credentials::Loader;
+use crate::forwarding::health::HealthCheckTimes;
+use crate::forwarding::proxy::ConnectionTimeouts;
 
-/// What is fixed instead of a setting, because some combinations would harm the
-/// cluster. The defaults are for production, tests use shorter times.
+/// The values that are not settings. The defaults are for production, tests use
+/// shorter times.
 #[derive(Debug, Clone, Default)]
 pub struct FixedValues {
     pub policy: Policy,
-    pub health: health::Times,
-    pub connection: proxy::Timeouts,
+    pub health_check_times: HealthCheckTimes,
+    pub connection_timeouts: ConnectionTimeouts,
 }
 
 /// Forwards connections, checks health, and follows the credentials and the
@@ -35,8 +37,8 @@ pub struct FixedValues {
 pub async fn run(
     listener: TcpListener,
     config: Config,
-    health_times: health::Times,
-    timeouts: proxy::Timeouts,
+    health_check_times: HealthCheckTimes,
+    connection_timeouts: ConnectionTimeouts,
     backends: Arc<Backends>,
 ) -> io::Result<()> {
     let interval = config.health.interval();
@@ -53,8 +55,8 @@ pub async fn run(
     tokio::select! {
         () = loader.run() => {}
         () = discovery => {}
-        () = health::run(backends.clone(), interval, health_times, credentials) => {}
-        () = proxy::serve(listener, backends, timeouts) => {}
+        () = health::run(backends.clone(), interval, health_check_times, credentials) => {}
+        () = proxy::serve(listener, backends, connection_timeouts) => {}
     }
     Ok(())
 }

@@ -27,14 +27,14 @@ const REQUEST: &[u8] =
 
 /// The times of health checks that are not settings.
 #[derive(Debug, Clone)]
-pub struct Times {
+pub struct HealthCheckTimes {
     /// Used instead of a longer interval while no known backend is healthy.
     pub all_unhealthy_interval: Duration,
     /// Limit for one check.
     pub timeout: Duration,
 }
 
-impl Default for Times {
+impl Default for HealthCheckTimes {
     fn default() -> Self {
         Self {
             all_unhealthy_interval: Duration::from_secs(1),
@@ -50,7 +50,7 @@ impl Default for Times {
 pub async fn run(
     backends: Arc<Backends>,
     interval: Duration,
-    times: Times,
+    times: HealthCheckTimes,
     mut credentials: Credentials,
 ) {
     let mut tls = connector(None).expect("no credentials to fail on");
@@ -72,7 +72,7 @@ pub async fn run(
 }
 
 /// Checks more often while no known backend is healthy, to recover faster.
-fn next_interval(interval: Duration, times: &Times, any_healthy: bool) -> Duration {
+fn next_interval(interval: Duration, times: &HealthCheckTimes, any_healthy: bool) -> Duration {
     if any_healthy {
         interval
     } else {
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn never_checks_less_often_while_no_backend_is_healthy() {
-        let times = Times::default();
+        let times = HealthCheckTimes::default();
         let [short, one, long] = [500, 1_000, 5_000].map(Duration::from_millis);
         assert_eq!(next_interval(long, &times, true), long);
         assert_eq!(next_interval(long, &times, false), one);

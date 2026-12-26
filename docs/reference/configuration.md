@@ -20,6 +20,6 @@ To change `listen`, uninstall proreus first and install it again afterwards. Oth
 
 | Key | Default | Meaning |
 |---|---|---|
-| `interval_ms` | `5000` | Time between requests for `/readyz` to each API server, varied by up to 20%. While no API server is healthy, it is at most 1 second |
+| `interval_ms` | `5000` | Time between requests for `/readyz` to each API server, varied by up to 20%. While no API server is healthy, it is at most 1 second, varied in the same way |
 
-A longer interval puts less load on the API servers, but failures are noticed later. All other values for health checks and connections are fixed, see [Fixed values](../design.md#fixed-values).
+A longer interval puts less load on the API servers, but failures are noticed later. From about 10 seconds, this has [more consequences](../design.md#fixed-values). All other values for health checks and connections are fixed, see [Fixed values](../design.md#fixed-values).

@@ -126,15 +126,20 @@ Only the interval of the health checks is a setting, because the right value dep
 | Value | | Reason |
 |---|---|---|
 | Interval while no known backend is healthy | 1 second | Nothing better can be used until a check succeeds, so finding a backend quickly matters more than the load |
-| Timeout of a check | 3 seconds | Longer than the 2 seconds after which the API server gives up its own check of etcd, so that its answer [usually arrives in time](results.md#in-the-lab). Longer still would delay noticing a backend that does not respond |
+| Timeout of a check | 3 seconds | Without a TLS handshake in this time, a backend counts as "no response". Longer than the 2 seconds after which the API server gives up its own check of etcd, so that a slow one is [rarely mistaken](results.md#in-the-lab) for a dead one. Longer still would delay noticing a dead one |
 | Failures until unhealthy | 3 | One or two failed checks can be a brief disturbance, and connections may be cut once a backend is unhealthy. Each further check would delay noticing a real failure by an interval |
 | Successes until healthy | 2 | A single good answer may be chance while an API server starts or is unstable. More would keep a backend that works out of use |
 | Limit for connecting | 2 seconds | Connecting normally takes milliseconds, and Linux repeats a lost first packet after 1 second, so one loss is tolerated. A node client waits this long for each dead backend that is tried |
 | Unacknowledged data (`TCP_USER_TIMEOUT`) | 30 seconds | Longer than health checks need to notice a failure with the default interval, so that it only acts when they do not see it |
-| Connections stay on a backend that is not ready | 15 seconds | Longer than a brief failure of `/readyz`, but short enough that nodes do not become `NotReady` |
-| Connections stay on a removed backend, at least | 30 seconds | Longer than a brief change of the list while a CP node recovers |
+| Connections stay on a backend that is not ready | 15 seconds | Longer than a brief failure of `/readyz`, but with the default interval short enough that nodes do not become `NotReady` |
+| Connections stay on a removed backend, at least | 30 seconds | Meant to outlast a brief change of the list while a CP node recovers. How long such a change lasts was not measured |
 
-The last two are explained in [Choosing backends](#choosing-backends-and-cutting-connections). A configuration that still contains a removed setting is rejected, like any unknown setting, so that nobody relies on a value that has no effect.
+A longer interval has a price, because the fixed times do not grow with it. From about 10 seconds:
+
+- `TCP_USER_TIMEOUT` can close a connection before the health checks notice the failure.
+- A node that hangs on a backend that is not ready can become `NotReady` before its connections are cut.
+
+The last two values are explained in [Choosing backends](#choosing-backends-and-cutting-connections). A configuration that still contains a removed setting is rejected, like any unknown setting, so that nobody relies on a value that has no effect.
 
 Tests pass shorter times to the proxy directly, not through the configuration.
 
