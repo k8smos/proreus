@@ -378,7 +378,7 @@ The annotation means that the switch was completed. If the DaemonSet does not us
 
 `kubeadm upgrade` writes the DaemonSet again, on the CP node that is upgraded last. From Kubernetes 1.37 on, it can apply the same patch with `--patches`, which keeps the switch. kubeadm does not remember the directory, so the patch must be on every CP node and used at every upgrade. Otherwise kube-proxy is reset, and `enable` has to be run again.
 
-`uninstall` and `restore` refuse as long as the ConfigMap exists, also after a reset: the next upgrade with the patch would switch kube-proxy again.
+`uninstall` and `restore` refuse as long as the ConfigMap exists, also after a reset: the next upgrade with the patch would switch kube-proxy again. Without the Role, kubelet gets the answer 403, which counts as not switched. An API server that just started can also answer 403 for about a second, so it only counts after 3 seconds.
 
 ### Cilium
 

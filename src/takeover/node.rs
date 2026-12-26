@@ -187,9 +187,7 @@ pub async fn restore_node(listen: SocketAddr) -> Result<()> {
         let address = kubeconfig::read(&kubelet)?;
         was_ready = is_ready(&get_node(&kubelet, &address).await?);
         ensure!(
-            !kube_proxy::switched_to(&kubelet, &address)
-                .await?
-                .is_some_and(|address| address.uses(listen)),
+            !kube_proxy::was_switched(&kubelet, &address, listen).await?,
             "kube-proxy is switched to proreus: run `proreus disable kube-proxy` on a CP node first"
         );
     }
@@ -284,8 +282,8 @@ pub async fn dependents(listen: SocketAddr) -> Dependents {
 async fn kube_proxy_uses(listen: SocketAddr) -> Option<bool> {
     let kubelet = NodeClient::Kubelet.kubeconfig();
     let address = kubeconfig::read(&kubelet).ok()?;
-    let kube_proxy = kube_proxy::switched_to(&kubelet, &address).await.ok()?;
-    Some(kube_proxy.is_some_and(|address| address.uses(listen)))
+    let was_switched = kube_proxy::was_switched(&kubelet, &address, listen).await;
+    was_switched.ok()
 }
 
 async fn restore_node_client(

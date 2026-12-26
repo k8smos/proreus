@@ -42,6 +42,7 @@ const SWITCHED_MARK: &str = "kubectl get configmap proreus-kube-proxy --namespac
     --output jsonpath='{.metadata.annotations.proreus/switched}'";
 /// What `kubeadm upgrade` does to kube-proxy on the last CP node.
 const UPGRADE_KUBE_PROXY: &str = "kubeadm upgrade node phase addon kube-proxy";
+const WITH_PATCH: &str = "--patches /root/patches";
 const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
 /// Where the original addresses are recorded.
 const RECORDS: &str = "/etc/proreus/original";
@@ -55,6 +56,13 @@ const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready
 fn pin(kubeconfig: &str) -> String {
     let path = format!("/etc/kubernetes/{kubeconfig}");
     format!("mount --bind {path} {path}")
+}
+
+/// kube-proxy as kubeadm installed it.
+struct OriginalKubeProxy {
+    address: String,
+    config: String,
+    template: String,
 }
 
 struct Cluster {
@@ -443,56 +451,75 @@ impl Cluster {
         }
     }
 
-    /// Switches kube-proxy, resets it as an upgrade does, and switches it back.
+    /// Switches kube-proxy, in every way that is supported, and back.
     fn check_kube_proxy(&self) {
-        const PATCH: &str = "kubeproxydaemonset+strategic.json";
-        const WITH_PATCH: &str = "--patches /root/patches";
-        let run = |script: &str| self.run(CONTROL_PLANE, script);
-        let config = run(KUBE_PROXY_CONFIG);
-        let template = run(KUBE_PROXY_TEMPLATE);
         let resolve = format!("getent ahostsv4 {CONTROL_PLANE} | head -1 | cut -d ' ' -f 1");
-        let original = format!("{}:6443", self.run(WORKER, &resolve).trim());
-        let check_original = || {
-            self.wait_for_kube_proxy_at(&original);
-            assert_eq!(run(KUBE_PROXY_CONFIG), config);
-            assert_eq!(run(KUBE_PROXY_TEMPLATE), template);
-            self.refused(CONTROL_PLANE, CREATED_BY_ENABLE);
+        let original = OriginalKubeProxy {
+            address: format!("{}:6443", self.run(WORKER, &resolve).trim()),
+            config: self.run(CONTROL_PLANE, KUBE_PROXY_CONFIG),
+            template: self.run(CONTROL_PLANE, KUBE_PROXY_TEMPLATE),
         };
-        let check_switched = || {
-            self.wait_for_kube_proxy_at(LOCAL_ENDPOINT);
-            assert_eq!(run(KUBE_PROXY_CONFIG), config);
-            assert_eq!(run(SWITCHED_MARK), "true");
-            self.check_refused_while_switched();
-        };
-        let patch = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/kubeadm-patches/");
-        run("mkdir /root/patches");
+        self.copy_patch();
+        self.assert_not_switched(&original);
+
+        self.run(CONTROL_PLANE, "proreus enable kube-proxy");
+        self.assert_switched(&original);
+        self.check_kube_proxy_permissions();
+        self.check_upgrades(&original);
+        self.check_interrupted_disable(&original);
+        self.check_failed_switch(&original);
+        self.check_patch_before_enable(&original);
+    }
+
+    fn copy_patch(&self) {
+        const PATCH: &str = "kubeproxydaemonset+strategic.json";
+        const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/kubeadm-patches");
+        self.run(CONTROL_PLANE, "mkdir /root/patches");
         self.copy(
-            &format!("{patch}{PATCH}"),
+            &format!("{DIR}/{PATCH}"),
             CONTROL_PLANE,
             &format!("/root/patches/{PATCH}"),
         );
-        check_original();
+    }
 
-        run("proreus enable kube-proxy");
-        check_switched();
-        self.check_kube_proxy_permissions();
+    fn assert_not_switched(&self, original: &OriginalKubeProxy) {
+        self.wait_for_kube_proxy_at(&original.address);
+        assert_eq!(self.run(CONTROL_PLANE, KUBE_PROXY_CONFIG), original.config);
+        assert_eq!(
+            self.run(CONTROL_PLANE, KUBE_PROXY_TEMPLATE),
+            original.template
+        );
+        self.refused(CONTROL_PLANE, CREATED_BY_ENABLE);
+    }
 
-        // An upgrade with the patch keeps the switch, and nothing is left to do.
+    fn assert_switched(&self, original: &OriginalKubeProxy) {
+        self.wait_for_kube_proxy_at(LOCAL_ENDPOINT);
+        assert_eq!(self.run(CONTROL_PLANE, KUBE_PROXY_CONFIG), original.config);
+        assert_eq!(self.run(CONTROL_PLANE, SWITCHED_MARK), "true");
+        self.check_refused_while_switched();
+    }
+
+    /// An upgrade only keeps the switch with the patch. `enable` repairs what is missing.
+    fn check_upgrades(&self, original: &OriginalKubeProxy) {
+        let run = |script: &str| self.run(CONTROL_PLANE, script);
         self.upgrade_kube_proxy(WITH_PATCH);
-        check_switched();
+        self.assert_switched(original);
         let generation = run(KUBE_PROXY_GENERATION);
+        run("kubectl delete role proreus-kube-proxy --namespace kube-system");
         run("proreus enable kube-proxy");
         assert_eq!(run(KUBE_PROXY_GENERATION), generation);
+        run("kubectl get role proreus-kube-proxy --namespace kube-system");
 
-        // One without it resets the switch, but the mark stays.
         self.upgrade_kube_proxy("");
-        self.wait_for_kube_proxy_at(&original);
+        self.wait_for_kube_proxy_at(&original.address);
         assert_eq!(run(SWITCHED_MARK), "true");
         self.check_refused_while_switched();
         run("proreus enable kube-proxy");
-        check_switched();
+        self.assert_switched(original);
+    }
 
-        // An interrupted `disable` continues.
+    fn check_interrupted_disable(&self, original: &OriginalKubeProxy) {
+        let run = |script: &str| self.run(CONTROL_PLANE, script);
         run(&format!(
             "proreus disable kube-proxy & while test \"$({SWITCHED_MARK})\"; do sleep 0.1; done
             kill $!"
@@ -500,19 +527,18 @@ impl Cluster {
         self.check_refused_while_switched();
         let output = run("proreus disable kube-proxy");
         assert!(output.contains("kubeadm patch"), "{output}");
-        check_original();
+        self.assert_not_switched(original);
         let output = run("proreus disable kube-proxy");
         assert!(output.contains("does not use proreus"), "{output}");
+    }
 
-        self.check_failed_switch(&original);
-        check_original();
-
-        // In a cluster created with the patch, kube-proxy waits for the ConfigMap.
-        run(&format!("{UPGRADE_KUBE_PROXY} {WITH_PATCH}"));
-        run("proreus enable kube-proxy");
-        check_switched();
-        run("proreus disable kube-proxy");
-        check_original();
+    /// In a cluster that was created with the patch, kube-proxy waits for `enable`.
+    fn check_patch_before_enable(&self, original: &OriginalKubeProxy) {
+        self.run(CONTROL_PLANE, &format!("{UPGRADE_KUBE_PROXY} {WITH_PATCH}"));
+        self.run(CONTROL_PLANE, "proreus enable kube-proxy");
+        self.assert_switched(original);
+        self.run(CONTROL_PLANE, "proreus disable kube-proxy");
+        self.assert_not_switched(original);
     }
 
     /// Nodes may only read this ConfigMap, even if no Pod on them uses it.
@@ -539,19 +565,21 @@ impl Cluster {
     }
 
     /// Makes kube-proxy bypass proreus although it was switched.
-    fn check_failed_switch(&self, original: &str) {
+    fn check_failed_switch(&self, original: &OriginalKubeProxy) {
         let error = self.refused(
             CONTROL_PLANE,
             &format!(
                 "(until kubectl get configmap proreus-kube-proxy --namespace kube-system; do :; done
                 kubectl get configmap proreus-kube-proxy --namespace kube-system --output yaml \
-                    | sed 's|https://{LOCAL_ENDPOINT}|https://{original}|' \
+                    | sed 's|https://{LOCAL_ENDPOINT}|https://{}|' \
                     | kubectl replace --filename -) > /dev/null 2>&1 &
-                proreus enable kube-proxy"
+                proreus enable kube-proxy",
+                original.address
             ),
         );
         assert!(error.contains("not connected to proreus"), "{error}");
         assert!(error.contains("was restored"), "{error}");
+        self.assert_not_switched(original);
     }
 
     /// Nobody can tell whether kube-proxy depends on the service, so it is kept.

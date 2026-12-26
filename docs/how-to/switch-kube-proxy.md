@@ -26,6 +26,8 @@ curl -fsSL -o "/etc/kubernetes/patches/$PATCH" \
 
 If you already use a directory for kubeadm patches, put the file there, because kubeadm only takes one directory. Then [use it at every upgrade](upgrade-the-cluster.md).
 
+Run `proreus enable kube-proxy` before the first upgrade with the patch: with the patch alone, new kube-proxy Pods wait for a ConfigMap that does not exist yet. For the same reason, if you create a cluster with the patch (`patches.directory` in the kubeadm `InitConfiguration`), kube-proxy only starts once you have run `enable`.
+
 ## Add a node later
 
 Run `kubeadm join`, then `proreus install`. Until proreus is installed, kube-proxy fails on the new node. It recovers by itself.

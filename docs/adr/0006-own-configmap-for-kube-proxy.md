@@ -16,4 +16,3 @@ An [experiment](https://github.com/k8smos/proreus/issues/2#issuecomment-80624547
 - The patch must be removed from every CP node after `disable`. Otherwise, the next upgrade makes new kube-proxy Pods wait for a ConfigMap that does not exist.
 - After a reset, the ConfigMap is still there. The annotation `proreus/switched` on it says that the switch was completed, which tells a reset apart from an `enable` or `disable` that is still running.
 - All nodes may read this one ConfigMap, which contains no secrets. Without this permission, kubelet could no longer read it exactly when kube-proxy was reset.
-- The ConfigMap is a copy: if kubeadm's kubeconfig for kube-proxy changes, for example with a new cluster CA, run `enable` again.

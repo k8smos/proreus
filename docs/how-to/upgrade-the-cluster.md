@@ -6,7 +6,7 @@ Only [kube-proxy](switch-kube-proxy.md) needs attention, because `kubeadm upgrad
 
 ## To Kubernetes 1.37 or later
 
-[Put the patch on every control plane node](switch-kube-proxy.md#keep-the-switch-during-upgrades) once. Then name its directory at **every** upgrade, on **every** control plane node, because kubeadm does not remember it:
+[Put the patch on every control plane node](switch-kube-proxy.md#keep-the-switch-during-upgrades) once, after you have switched kube-proxy. Then name its directory at **every** upgrade, on **every** control plane node, because kubeadm does not remember it:
 
 ```bash
 # First control plane node
