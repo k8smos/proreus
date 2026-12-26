@@ -4,12 +4,18 @@ Wants=network-online.target
 # containerd creates its directories, which are hidden below.
 After=network-online.target containerd.service
 Before=kubelet.service
+# Never give up, see docs/design.md.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/proreus
 StateDirectory=proreus
 Restart=always
 RestartSec=1
+WatchdogSec=30
+WatchdogSignal=SIGKILL
+LimitCORE=0
+LimitNOFILE=65536
 
 # The sandbox, see docs/design.md. Only use options that exist in systemd 249.
 CapabilityBoundingSet=
