@@ -17,9 +17,12 @@ use crate::takeover::failures::Failures;
 use crate::takeover::kubeconfig::{self, Address};
 use crate::takeover::node::{START_LIMIT, TakenOver};
 use crate::takeover::node_client::{self, NodeClient};
-use crate::takeover::{cluster, files, node};
+use crate::takeover::policy::ServiceStep;
+use crate::takeover::{cluster, files, node, policy};
 
 const UNIT: &str = "/etc/systemd/system/proreus.service";
+/// What `systemctl enable` creates for `UNIT_TEXT`.
+const ENABLED: &str = "/etc/systemd/system/multi-user.target.wants/proreus.service";
 const UNIT_TEXT: &str = include_str!("../../deploy/proreus.service");
 const RBAC: &str = include_str!("../../deploy/rbac.yaml");
 const UNIT_BINARY: &str = "/usr/local/bin/proreus";
@@ -63,6 +66,8 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
     check_sandbox_allows(&config).with_context(|| format!("in {CONFIG}"))?;
     let local = cluster::local_endpoint(config.listen);
 
+    let unit = unit(&std::env::current_exe()?)?;
+
     println!("Starting the service ...");
     let before = ServiceState::read()?;
     if !before.active {
@@ -70,20 +75,19 @@ async fn try_install(seeds: &[String], undo: &mut Undo) -> Result<()> {
             .await
             .with_context(|| format!("{} is not free", config.listen))?;
     }
-    let binary = std::env::current_exe()?;
     undo.service = Some(PreviousService {
         file: files::read_if_exists(Path::new(UNIT))?,
         state: before,
         listen: config.listen,
     });
-    files::create(Path::new(UNIT), &unit(&binary)?)?;
+    files::create(Path::new(UNIT), &unit)?;
     node_client::systemctl(&["daemon-reload"])?;
     node_client::systemctl(&["enable", "--quiet", "proreus"])?;
     node_client::systemctl(&["restart", "proreus"])?;
     node::wait_for_api(&kubelet, &local).await?;
     ensure_permission(&kubelet, &local).await?;
 
-    node::take_over(config.listen, &mut undo.taken_over).await
+    node::take_over_node(config.listen, &mut undo.taken_over).await
 }
 
 /// What one run of `install` changed.
@@ -107,8 +111,8 @@ struct ServiceState {
     /// Also if its file is not the one that `install` writes.
     exists: bool,
     active: bool,
-    /// Active, or about to be, such as between two attempts to start.
-    running: bool,
+    /// Active, or still trying to start.
+    started: bool,
     enabled: bool,
 }
 
@@ -129,7 +133,7 @@ impl ServiceState {
         Self {
             exists: !is("LoadState", &["not-found"]),
             active: is("ActiveState", &["active"]),
-            running: is("ActiveState", &["active", "activating", "reloading"]),
+            started: is("ActiveState", &["active", "activating", "reloading"]),
             enabled: is("UnitFileState", &["enabled", "enabled-runtime"]),
         }
     }
@@ -145,23 +149,31 @@ impl Undo {
         {
             service.restore_file(&mut failures);
             // Before the restarts: node clients of an earlier run already depend on it.
-            if service.state.running {
+            if service.state.started {
                 service.restart(&mut failures).await;
             }
             eprintln!("The proreus binary was not restored. If you replaced it, put the");
             eprintln!("previous version back and run `systemctl restart proreus`.");
         }
-        self.taken_over.restart(&mut failures).await;
+        self.taken_over.restore(&mut failures).await;
 
-        if let Some(service) = &self.service
-            && !service.state.running
-        {
+        if let Some(service) = &self.service {
             let dependents = node::dependents(service.listen).await;
-            if !dependents.is_empty() {
-                service.keep(&dependents, &mut failures).await;
-                return failures.into_result();
+            let ServiceState {
+                exists, started, ..
+            } = service.state;
+            match policy::service_step(exists, started, !dependents.is_empty()) {
+                ServiceStep::Nothing => {}
+                ServiceStep::Keep => {
+                    service.keep(&dependents, &mut failures).await;
+                    return failures.into_result();
+                }
+                ServiceStep::Stop => {
+                    let stopped = node_client::systemctl(&["stop", "proreus"]);
+                    failures.check("the service", stopped);
+                }
+                ServiceStep::Remove => remove_new_service(&mut failures),
             }
-            service.stop(&mut failures);
         }
         if self.config {
             failures.check("the configuration", files::remove_file(Path::new(CONFIG)));
@@ -173,10 +185,9 @@ impl Undo {
 impl PreviousService {
     /// Puts the previous service file back, and restores whether it starts at boot.
     fn restore_file(&self, failures: &mut Failures) {
-        // This removes a service file that is a symbolic link, so it comes first.
         if !self.state.enabled {
-            let disabled = node_client::systemctl(&["disable", "--quiet", "proreus"]);
-            failures.check("the service", disabled);
+            // `systemctl disable` would also remove a service file that is a symbolic link.
+            failures.check("the service", files::remove_file(Path::new(ENABLED)));
         }
         let file = match &self.file {
             Some(text) => files::create(Path::new(UNIT), text),
@@ -212,20 +223,14 @@ impl PreviousService {
             dependents.join(", ")
         ));
     }
+}
 
-    /// Stops a service that did not run before, and removes it if it is new.
-    fn stop(&self, failures: &mut Failures) {
-        if self.state.exists {
-            let stopped = node_client::systemctl(&["stop", "proreus"]);
-            failures.check("the service", stopped);
-            return;
-        }
-        let disabled = node_client::systemctl(&["disable", "--quiet", "--now", "proreus"]);
-        failures.check("the service", disabled);
-        failures.check("the service file", files::remove_file(Path::new(UNIT)));
-        failures.check("the service", node_client::systemctl(&["daemon-reload"]));
-        failures.check("the state directory", files::remove_dir(Path::new(STATE)));
-    }
+fn remove_new_service(failures: &mut Failures) {
+    let disabled = node_client::systemctl(&["disable", "--quiet", "--now", "proreus"]);
+    failures.check("the service", disabled);
+    failures.check("the service file", files::remove_file(Path::new(UNIT)));
+    failures.check("the service", node_client::systemctl(&["daemon-reload"]));
+    failures.check("the state directory", files::remove_dir(Path::new(STATE)));
 }
 
 /// Restores this node's node clients and removes the service.
@@ -240,6 +245,7 @@ pub async fn uninstall() -> Result<()> {
     println!("Done. {CONFIG}, the binary and the cluster permissions were kept.");
     Ok(())
 }
+
 /// Stops at the first failure, so that `uninstall` can be run again.
 fn remove_service() -> Result<()> {
     node_client::systemctl(&["disable", "--quiet", "--now", "proreus"])?;
@@ -420,7 +426,7 @@ mod tests {
             let state = ServiceState::parse(&format!(
                 "LoadState={load}\nActiveState={active}\nUnitFileState={file}\n"
             ));
-            (state.exists, state.active, state.running, state.enabled)
+            (state.exists, state.active, state.started, state.enabled)
         };
         for (properties, expected) in [
             (("loaded", "active", "enabled"), (true, true, true, true)),

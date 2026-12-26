@@ -36,7 +36,7 @@ pub async fn takeover() -> Result<()> {
         .context("proreus does not work yet; nothing was changed")?;
 
     let mut taken_over = TakenOver::default();
-    let Err(error) = take_over(config.listen, &mut taken_over).await else {
+    let Err(error) = take_over_node(config.listen, &mut taken_over).await else {
         println!("Done. This node now reaches the API servers through proreus.");
         return Ok(());
     };
@@ -44,7 +44,7 @@ pub async fn takeover() -> Result<()> {
     eprintln!("Restoring the node ...");
     let mut failures = Failures::default();
     taken_over.restore_addresses();
-    taken_over.restart(&mut failures).await;
+    taken_over.restore(&mut failures).await;
     match failures.into_result() {
         Ok(()) => bail!("the takeover failed and was undone"),
         Err(undo_error) => bail!(
@@ -90,14 +90,14 @@ pub struct TakenOver {
 
 impl TakenOver {
     /// Changes all files before any restart: a node client that keeps crashing
-    /// then recovers on its own. `restart` tries again, and reports, what fails here.
+    /// then recovers on its own. `restore` tries again, and reports, what fails here.
     pub fn restore_addresses(&self) {
         for (node_client, original) in &self.originals {
             let _ = restore_address(*node_client, original);
         }
     }
 
-    pub async fn restart(&self, failures: &mut Failures) {
+    pub async fn restore(&self, failures: &mut Failures) {
         for (node_client, original) in self.originals.iter().rev() {
             let restored = restore_node_client(*node_client, original, self.was_ready).await;
             failures.check(node_client.process(), restored);
@@ -111,10 +111,13 @@ impl TakenOver {
 
 /// Takes over the node clients one after the other, then marks the Node object.
 /// Records in `taken_over` what has to be undone if it fails.
-pub async fn take_over(listen: SocketAddr, taken_over: &mut TakenOver) -> Result<()> {
+pub async fn take_over_node(listen: SocketAddr, taken_over: &mut TakenOver) -> Result<()> {
     let kubelet = NodeClient::Kubelet.kubeconfig();
     let local = cluster::local_endpoint(listen);
-    taken_over.was_ready = is_ready(&get_node(&kubelet, &local).await?);
+    let node = get_node(&kubelet, &local).await?;
+    taken_over.was_ready = is_ready(&node);
+    let annotations = node.metadata.annotations.unwrap_or_default();
+    let was_marked = annotations.contains_key(kube_proxy::NODE_MARK);
 
     let node_clients = NodeClient::on_this_node();
     for node_client in &node_clients {
@@ -158,7 +161,13 @@ pub async fn take_over(listen: SocketAddr, taken_over: &mut TakenOver) -> Result
     }
     let kube_proxy = kube_proxy::address(&kubelet, &local).await?;
     // Last, so that a failed takeover leaves no mark.
-    mark_node(&kubelet, Some(listen)).await?;
+    if let Err(error) = mark_node(&kubelet, Some(listen)).await {
+        if !was_marked {
+            // Only the answer may have been lost.
+            let _ = mark_node(&kubelet, None).await;
+        }
+        return Err(error);
+    }
     if !taken_over.was_ready {
         println!("The node is still not Ready, as before. Does it have a CNI plugin?");
     }
@@ -249,8 +258,7 @@ async fn originals_to_restore(
 }
 
 /// The names of the node clients on this node that depend on the local endpoint.
-/// One that cannot be checked counts too, except for kube-proxy, which is only
-/// known from the cluster.
+/// Those that proreus takes over also count if they cannot be checked.
 pub async fn dependents(listen: SocketAddr) -> Vec<String> {
     let depends = |node_client: &NodeClient| {
         kubeconfig::read(&node_client.kubeconfig()).map_or(true, |address| address.uses(listen))
@@ -268,7 +276,7 @@ pub async fn dependents(listen: SocketAddr) -> Vec<String> {
     names
 }
 
-/// It may not have connected yet, for example after the service was stopped.
+/// Whether kube-proxy is configured to use the local endpoint, even if it is not connected.
 async fn kube_proxy_uses(listen: SocketAddr) -> bool {
     let kubelet = NodeClient::Kubelet.kubeconfig();
     let Ok(address) = kubeconfig::read(&kubelet) else {

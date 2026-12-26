@@ -227,7 +227,7 @@ The whole cluster shares it, so it cannot hold a different address for each kind
 
 ## Installing and removing
 
-`install` and `uninstall` add the service, the configuration and the permissions to two smaller commands that can also be used alone: `proreus takeover` is steps 5 and 6 of `install`, and `proreus restore` is steps 1 to 5 of `uninstall`. They use the same code.
+`install` and `uninstall` add the service, the configuration and the permissions to two smaller commands that can also be used alone: `proreus takeover` is steps 3, 5 and 6 of `install`, and `proreus restore` is steps 1 to 5 of `uninstall`. They use the same code.
 
 Proreus is a single binary. It is not copied: the service runs it from where it is, so put it in its final place first. `proreus install [--seed ADDRESS]...`:
 

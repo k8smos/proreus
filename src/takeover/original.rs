@@ -1,7 +1,6 @@
 //! Records the original address of each node client, for the restore.
 
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -23,6 +22,8 @@ pub fn save(node_client: NodeClient, address: &Address) -> Result<()> {
 }
 
 fn create_directory() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(ONLY_OWNER).create(DIRECTORY)?;
     // It may have existed before.

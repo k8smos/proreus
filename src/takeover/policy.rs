@@ -40,6 +40,27 @@ pub fn restore_step(current: &Address, listen: SocketAddr, connected: bool) -> S
     }
 }
 
+/// What is left to do for the service when a failed installation is undone.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServiceStep {
+    Nothing,
+    /// Stopping it would cut off a node client.
+    Keep,
+    Stop,
+    Remove,
+}
+
+/// `existed` and `started` describe the service before the installation. `needed`
+/// is whether a node client of this node depends on it now.
+pub fn service_step(existed: bool, started: bool, needed: bool) -> ServiceStep {
+    match (existed, started, needed) {
+        (true, true, _) => ServiceStep::Nothing,
+        (_, _, true) => ServiceStep::Keep,
+        (true, false, false) => ServiceStep::Stop,
+        (false, _, false) => ServiceStep::Remove,
+    }
+}
+
 /// Whether the takeover of a node client is still in place, judged by its kubeconfig.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakeoverState {
@@ -126,6 +147,23 @@ mod tests {
             (&original, false, Step::Nothing),
         ] {
             assert_eq!(restore_step(current, listen, connected), expected);
+        }
+    }
+
+    #[test]
+    fn undo_leaves_the_service_as_it_was_unless_it_is_needed() {
+        for (existed, started, needed, expected) in [
+            (true, true, false, ServiceStep::Nothing),
+            (true, true, true, ServiceStep::Nothing),
+            (true, false, false, ServiceStep::Stop),
+            (true, false, true, ServiceStep::Keep),
+            (false, false, false, ServiceStep::Remove),
+            (false, false, true, ServiceStep::Keep),
+            // It was running, but its file was gone.
+            (false, true, false, ServiceStep::Remove),
+            (false, true, true, ServiceStep::Keep),
+        ] {
+            assert_eq!(service_step(existed, started, needed), expected);
         }
     }
 
