@@ -138,7 +138,15 @@ Notes:
 - For new clusters, adding `127.0.0.1` and `localhost` to `certSANs` at `kubeadm init` is recommended. It is not required when only kubelet is taken over.
 - There is no takeover through `/etc/hosts`: it can change the IP but not the port, tools such as cloud-init may revert it, and running hostNetwork Pods [do not see the change](results.md#tests-of-the-architecture-with-local-apiserver-lb).
 
-Proreus checks once, at startup, whether the takeover of these files is still in place, and logs a warning if not. It never changes them by itself, and skips files that do not exist yet. There is no periodic check: mainly a new kubelet bootstrap would change them, which is rare. The price is that such a change is only noticed at the next start. The first `install` on a node also logs these warnings, because the service starts before the takeover.
+Joining again or a new kubelet bootstrap can undo the takeover at any time. So Proreus checks these files at startup and then every 5 minutes, and reports what it finds, but never changes them by itself:
+
+- It logs each change of state once: a warning when a node client bypasses Proreus or its file cannot be read, and an info message when the file points at the local endpoint again. The [metric](#observability) shows the current state.
+- A file is only read again when its modification time has changed, or when it could not be read before, so the check costs next to nothing.
+- Files that do not exist are skipped, as on a node that has not joined yet.
+- Only the file is checked, not the running process: a node client may not have read a changed file yet.
+- The interval is not a setting, because no other value would help more.
+
+An `install` that changes these files also logs the warnings, because the service starts before the takeover. The next check, up to 5 minutes later, reports that the takeover is in place.
 
 ## Joining
 
@@ -285,10 +293,11 @@ Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`,
 | `proreus_backend_connect_failures_total{backend}` | Failed attempts to connect to it |
 | `proreus_rejected_connections_total` | Connections closed because no backend was reachable |
 | `proreus_backend_list_received_timestamp_seconds` | When the cluster last sent the backend list, 0 if it has not since the start. It only sends the list when it changes or when the watch starts again |
+| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist |
 
 - The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
 - Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.
 - The metrics for each backend only cover the backend list. When every listed backend is unhealthy but connections are not rejected, a removed backend may be in use.
 - The format is written without a library, because there are only a few plain numbers. Histograms, such as for latency, would be a reason to use one.
 
-A takeover that is no longer in place at startup is logged as a warning.
+A takeover that is no longer in place is also logged as a warning, see [Takeover](#takeover).

@@ -54,9 +54,9 @@ The code has two bounded contexts, defined in the [glossary](GLOSSARY.md):
 | Context | Where | What it may change |
 |---|---|---|
 | Forwarding | `src/forwarding` | Its own saved list, nothing else on the node or in the cluster |
-| Takeover | `src/takeover` | The node, and the cluster where a command needs it. The check at startup only reads and reports |
+| Takeover | `src/takeover` | The node, and the cluster where a command needs it. The regular check of the takeover only reads and reports |
 
-They share the local endpoint, the configuration file and logging, and do not use each other's code.
+They share the local endpoint, the configuration file, logging and serving metrics, and do not use each other's code.
 
 In both, keep policy apart from mechanism:
 
