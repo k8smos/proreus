@@ -68,4 +68,4 @@ The certificates of the API servers must contain `127.0.0.1`. kubeadm does not a
 
 ## Before you uninstall proreus
 
-Change `k8sServiceHost` and `k8sServicePort` back to another address first. `proreus uninstall` refuses to run while Cilium is connected through it.
+Change `k8sServiceHost` and `k8sServicePort` back to another address first. `proreus uninstall` and `proreus restore` refuse to run while Cilium is connected through it.

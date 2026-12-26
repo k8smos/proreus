@@ -209,10 +209,11 @@ fn program(cmdline: &[u8]) -> &[u8] {
 }
 
 pub fn systemctl(arguments: &[&str]) -> Result<()> {
-    run("systemctl", arguments)
+    run("systemctl", arguments).map(drop)
 }
 
-fn run(program: &str, arguments: &[&str]) -> Result<()> {
+/// Returns what the program prints.
+pub fn run(program: &str, arguments: &[&str]) -> Result<String> {
     let command = format!("{program} {}", arguments.join(" "));
     let output = Command::new(program)
         .args(arguments)
@@ -223,7 +224,7 @@ fn run(program: &str, arguments: &[&str]) -> Result<()> {
         "{command} failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

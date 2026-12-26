@@ -31,6 +31,9 @@ const KUBE_PROXY_CONFIG: &str = "kubectl get configmap kube-proxy --namespace ku
 /// It does not have the service's limit on sockets.
 const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property MainPID --value proreus) \
     setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
+const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
+/// Where the original addresses are recorded.
+const RECORDS: &str = "/etc/proreus/original";
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
 /// Makes a kubeconfig impossible to replace: nothing can be renamed over a mount.
@@ -140,6 +143,7 @@ impl Cluster {
         self.run(node, &write("/var/lib/proreus"));
         for dir in [
             "/etc/kubernetes",
+            "/etc/proreus/original",
             "/home",
             "/root",
             "/run",
@@ -217,7 +221,6 @@ impl Cluster {
 
     /// Updates the service while the kubeconfig cannot be replaced.
     fn check_failed_update(&self, node: &str) {
-        const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
         self.run(
             node,
             "printf '[Service]\nExecStart=/usr/local/bin/proreus\nStateDirectory=proreus\n' \
@@ -238,6 +241,30 @@ impl Cluster {
         assert_eq!(self.run(node, reload).trim(), "no");
         self.run(node, "systemctl is-active proreus");
         self.run(node, "curl --insecure https://127.0.0.1:6543/readyz");
+        // `install` enables the service, but it was not enabled before.
+        self.refused(
+            node,
+            "systemctl list-dependencies multi-user.target | grep proreus",
+        );
+    }
+
+    /// A service that was stopped or disabled before a failed update is so afterwards.
+    fn check_failed_update_of_stopped_service(&self, node: &str) {
+        let state = "systemctl show --property ActiveState,UnitFileState proreus | sort";
+        let service = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/proreus.service");
+        self.copy(service, node, "/etc/systemd/system/proreus.service");
+        self.run(node, "systemctl daemon-reload && systemctl stop proreus");
+        self.run(node, &pin("kubelet.conf"));
+        for (command, enabled) in [("enable", "enabled"), ("disable", "disabled")] {
+            self.run(node, &format!("systemctl {command} proreus"));
+            let error = self.refused(node, "proreus install");
+            assert!(error.contains("failed and was undone"), "{error}");
+            assert_eq!(
+                self.run(node, state),
+                format!("ActiveState=inactive\nUnitFileState={enabled}\n")
+            );
+        }
+        self.run(node, "umount /etc/kubernetes/kubelet.conf");
     }
 
     /// Fails an installation in a way that kubelet cannot be restored either: it
@@ -260,9 +287,125 @@ impl Cluster {
         assert!(self.run(node, KUBELET_CONF).contains(":6543"));
         self.run(node, "systemctl is-active proreus");
 
+        // Now kubelet depends on it from an earlier run.
+        self.run(node, "systemctl disable --now proreus");
+        self.run(node, &pin("scheduler.conf"));
+        let error = self.refused(node, "proreus install");
+        self.run(node, "umount /etc/kubernetes/scheduler.conf");
+        assert!(error.contains("the service was kept"), "{error}");
+        self.run(
+            node,
+            "systemctl is-active proreus && systemctl is-enabled proreus",
+        );
+
         // The record of the original address is still there.
         self.run(node, "proreus uninstall");
         assert_eq!(self.run(node, KUBELET_CONF), kubelet_conf);
+    }
+
+    /// Deploys proreus without `install`: only the files, the service and the permissions.
+    fn deploy_files(&self) {
+        const DEPLOY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy");
+        for node in NODES {
+            self.run(
+                node,
+                &format!(
+                    "systemctl disable --now proreus
+                    rm -rf /etc/proreus /var/lib/proreus && mkdir /etc/proreus
+                    echo 'seeds = [\"{CONTROL_PLANE}\"]' > /etc/proreus/config.toml"
+                ),
+            );
+            let service = format!("{DEPLOY}/proreus.service");
+            self.copy(&service, node, "/etc/systemd/system/proreus.service");
+            self.run(
+                node,
+                "systemctl daemon-reload && systemctl enable --now proreus",
+            );
+        }
+        let rbac = format!("{DEPLOY}/rbac.yaml");
+        self.copy(&rbac, CONTROL_PLANE, "/root/rbac.yaml");
+        self.run(
+            CONTROL_PLANE,
+            "kubectl delete role,rolebinding proreus && kubectl apply --filename /root/rbac.yaml",
+        );
+    }
+
+    /// `takeover` and `restore` with a service that they did not install, and that
+    /// tries to misuse the records of the original addresses.
+    fn check_takeover_and_restore(&self, node: &str) {
+        const FORGED: &str = "server = \"https://forged:6443\"\n";
+        const CONFS: &str = "cd /etc/kubernetes && cat kubelet.conf \
+            $(ls scheduler.conf controller-manager.conf 2>/dev/null)";
+        let mark = format!(
+            "kubectl get node {node} --output jsonpath='{{.metadata.annotations.proreus/listen}}'"
+        );
+        let mark = || self.run(CONTROL_PLANE, &mark);
+        let service = self.run(node, SERVICE);
+        let confs = self.run(node, CONFS);
+        self.run(
+            node,
+            &format!("mkdir /root/planted && printf '{FORGED}' > /root/planted/kubelet.toml"),
+        );
+        let plant = if node == WORKER {
+            "mkdir /var/lib/proreus/original
+            ln -s /root/planted/kubelet.toml /var/lib/proreus/original/kubelet.toml"
+        } else {
+            "ln -s /root/planted /var/lib/proreus/original"
+        };
+        self.run(node, &format!("{IN_SANDBOX} sh -c '{plant}'"));
+
+        // A failed takeover is undone, but the service is not touched.
+        let last = if node == WORKER {
+            "kubelet.conf"
+        } else {
+            "controller-manager.conf"
+        };
+        self.run(node, &pin(last));
+        let error = self.refused(node, "proreus takeover");
+        self.run(node, &format!("umount /etc/kubernetes/{last}"));
+        assert!(error.contains("failed and was undone"), "{error}");
+        assert_eq!(self.run(node, CONFS), confs);
+        assert_eq!(mark(), "");
+        self.refused(node, &format!("ls {RECORDS}"));
+
+        // An interrupted takeover continues.
+        self.run(
+            node,
+            "proreus takeover & until grep --quiet :6543 /etc/kubernetes/kubelet.conf; do sleep 0.1; done
+            kill $!",
+        );
+        assert_eq!(mark(), "");
+        for _ in 0..2 {
+            self.run(node, "proreus takeover");
+            assert_eq!(mark(), "127.0.0.1:6543");
+            self.wait_for_connections(node, "kubelet", "127.0.0.1:6543");
+        }
+        let planted = self.run(node, "cd /root/planted && ls && cat *");
+        assert_eq!(planted, format!("kubelet.toml\n{FORGED}"));
+
+        if node == WORKER {
+            // Without a trusted record, it gets the cluster endpoint, which is the same here.
+            self.run(node, &format!("rm -r {RECORDS}"));
+        }
+        for _ in 0..2 {
+            self.run(node, "proreus restore");
+            assert_eq!(self.run(node, CONFS), confs);
+            assert_eq!(mark(), "");
+        }
+        self.refused(node, &format!("ls {RECORDS}"));
+        self.run(
+            node,
+            "systemctl is-active proreus && systemctl is-enabled proreus",
+        );
+        assert_eq!(self.run(node, SERVICE), service);
+        self.wait_for_connections(node, "kubelet", &self.api_server(node));
+    }
+
+    /// The address that kubelet uses, as `ip:port`.
+    fn api_server(&self, node: &str) -> String {
+        let script = "server=$(sed -n 's|.*server: https://||p' /etc/kubernetes/kubelet.conf)
+            echo $(getent ahostsv4 ${server%:*} | head -1 | cut -d ' ' -f 1):${server##*:}";
+        self.run(node, script).trim().into()
     }
 
     /// Checks what the sandbox could break without stopping the proxy.
@@ -353,8 +496,11 @@ fn installs_switches_and_uninstalls() {
     cluster.run(CONTROL_PLANE, "proreus enable kube-proxy");
     for node in NODES {
         cluster.wait_for_connections(node, "kube-proxy", PROREUS);
-        let error = cluster.refused(node, "proreus uninstall");
-        assert!(error.contains("disable kube-proxy"), "{error}");
+        for command in ["proreus uninstall", "proreus restore"] {
+            let error = cluster.refused(node, command);
+            assert!(error.contains("disable kube-proxy"), "{error}");
+            assert!(cluster.run(node, KUBELET_CONF).contains(PROREUS));
+        }
     }
 
     cluster.run(CONTROL_PLANE, "proreus disable kube-proxy");
@@ -366,9 +512,15 @@ fn installs_switches_and_uninstalls() {
         cluster.run(node, "proreus uninstall");
         assert_eq!(cluster.run(node, KUBELET_CONF), kubelet_conf);
         cluster.refused(node, "systemctl is-active proreus");
+        cluster.refused(node, &format!("ls {RECORDS}"));
     }
     cluster.check_refused_settings(WORKER);
     cluster.check_failed_update(WORKER);
+    cluster.check_failed_update_of_stopped_service(WORKER);
     cluster.check_failed_restore(CONTROL_PLANE);
+    cluster.deploy_files();
+    for node in NODES {
+        cluster.check_takeover_and_restore(node);
+    }
     cluster.wait_for(CONTROL_PLANE, READY_NODES, "2");
 }

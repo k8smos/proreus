@@ -7,6 +7,8 @@ All commands except `--help` and `--version` need root. They exit with 0 on succ
 | `proreus [CONFIG_FILE]` | | Runs the proxy in the foreground, with `/etc/proreus/config.toml` by default. The service uses this. |
 | `proreus install [--seed ADDRESS]...` | Every node | Installs the service and takes over the node's components |
 | `proreus uninstall` | Every node | Restores the components and removes the service |
+| `proreus takeover` | Every node | Only takes over the node's components, through proreus that is already running |
+| `proreus restore` | Every node | Only restores the components. Proreus keeps running |
 | `proreus enable kube-proxy` | One control plane node | Makes kube-proxy use proreus on all nodes |
 | `proreus disable kube-proxy` | One control plane node | Restores the original address of kube-proxy on all nodes |
 | `proreus --help` | | Prints the usage |
@@ -24,7 +26,8 @@ The command changes the following:
 |---|---|---|
 | `/etc/proreus/config.toml` | All | Created with the seeds, if it does not exist |
 | `/etc/systemd/system/proreus.service` | All | Created, enabled and started |
-| `/var/lib/proreus/` | All | Created, for the original addresses and the last known list of API servers |
+| `/etc/proreus/original/` | All | Created, for the original addresses |
+| `/var/lib/proreus/` | All | Created, for the last known list of API servers |
 | `/etc/kubernetes/kubelet.conf` | All | `server` and `tls-server-name` |
 | `/etc/kubernetes/controller-manager.conf`, `scheduler.conf` | Control plane | `server` and `tls-server-name` |
 | Annotation `proreus/listen` of the Node | All | Set to the listen address |
@@ -32,13 +35,25 @@ The command changes the following:
 
 It refuses settings that the [service does not allow](configuration.md) before it changes anything.
 
-If a step fails, these changes are undone, and a service file that existed before is put back. If something cannot be undone, the rest still is, and the message lists all failures. A new service is kept while a component still depends on it: run `proreus uninstall` once the cause is gone. The Role and the RoleBinding stay, and a binary that was overwritten before the command ran is not restored.
+If a step fails, these changes are undone. A service that existed before gets its previous file back, and is running and enabled only if it was before. If something cannot be undone, the rest still is, and the message lists all failures. A service that did not run before is kept while a component of this node still depends on it, including kube-proxy and Cilium: run `proreus install` or `proreus uninstall` once the cause is gone. The Role and the RoleBinding stay, and a binary that was overwritten before the command ran is not restored.
 
 ## `proreus uninstall`
 
-It refuses to run while kube-proxy is configured to use proreus, or another program is connected to it. It keeps the configuration file, the binary, the Role and the RoleBinding.
+It does the same as [`proreus restore`](#proreus-restore), and refuses in the same cases. Then it removes the service and `/var/lib/proreus/`. It keeps the configuration file, the binary, the Role and the RoleBinding.
 
-A node without a record of its original address, for example because it joined through proreus, gets the cluster endpoint.
+## `proreus takeover`
+
+For nodes where proreus was [deployed without `install`](../how-to/install.md#deploy-without-install). The node must have joined, and proreus must be running with `/etc/proreus/config.toml`. The command changes the kubeconfigs, `/etc/proreus/original/` and the annotation, as in the table above. It does not change the service, the configuration or the permissions.
+
+If a step fails, these changes are undone. Running it again is safe, and continues an interrupted run.
+
+## `proreus restore`
+
+It restores the original addresses, and removes the annotation and `/etc/proreus/original/`. The service keeps running, and warns that the components bypass it.
+
+It refuses to run while kube-proxy is configured to use proreus, or another program is connected to it, and when a component cannot use its original address. Nothing has been changed then.
+
+A node without a record of its original address gets the cluster endpoint. This is the case if it joined through proreus, or was taken over by version 0.1.0-rc.1, whose records in `/var/lib/proreus/original/` are ignored because the service could have changed them.
 
 ## `proreus enable kube-proxy`
 

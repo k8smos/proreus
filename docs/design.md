@@ -227,18 +227,24 @@ The whole cluster shares it, so it cannot hold a different address for each kind
 
 ## Installing and removing
 
+`install` and `uninstall` add the service, the configuration and the permissions to two smaller commands that can also be used alone: `proreus takeover` is steps 5 and 6 of `install`, and `proreus restore` is steps 1 to 5 of `uninstall`. They use the same code.
+
 Proreus is a single binary. It is not copied: the service runs it from where it is, so put it in its final place first. `proreus install [--seed ADDRESS]...`:
 
 1. Creates `/etc/proreus/config.toml`, unless it exists. An existing one is refused, before anything is changed, if the [sandbox](#sandbox) does not allow its settings: a port below 1024, which needs a capability, or a `saved_list` outside `/var/lib/proreus`.
 2. Checks that the port of the local endpoint is free, then installs and starts the systemd service.
-3. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here.
-4. Checks that kubelet's credentials may read the API server list. If this is forbidden on a CP node, it applies `deploy/rbac.yaml` with `/etc/kubernetes/admin.conf`. On a worker, it only prints a warning.
-5. Takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/var/lib/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also renew its Lease, and be `Ready` if it was before. A new cluster without a CNI plugin is not.
+3. Checks that kubelet's credentials work through the local endpoint.
+4. Checks that they may read the API server list. If this is forbidden on a CP node, it applies `deploy/rbac.yaml` with `/etc/kubernetes/admin.conf`. On a worker, it only prints a warning.
+5. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here. Then takes over kubelet, then on a CP node the scheduler and controller-manager, one after the other: record the original address in `/etc/proreus/original`, change the kubeconfig, restart the component, and wait until it works. For kubelet, the node must also renew its Lease, and be `Ready` if it was before. A new cluster without a CNI plugin is not.
 6. Records the local endpoint on the Node object, in the annotation `proreus/listen`. `proreus enable kube-proxy` needs it.
 
 "Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because a node [stays `Ready`](results.md#tests-of-the-architecture-with-local-apiserver-lb) when kubelet bypasses Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
 
-If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A step that fails does not stop the others, and all failures are reported together. There is one exception: if the kubeconfig of a component cannot be restored, it still points at Proreus, so a service that this run created is kept, together with its configuration and the record of the original address. Removing it would cut off the component. `proreus uninstall` finishes the work once the cause is gone. If the service existed before, its previous service file is written back and the service is restarted and checked, before the components are restarted. The binary is not restored: the administrator replaced it before running `install`, which never sees the old one. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
+If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A step that fails does not stop the others, and all failures are reported together. If the service existed before, its previous service file is written back, and it is running and enabled only if it was before. If it was running, it is restarted and checked before the components are restarted.
+
+There is one exception: a service that did not run before is kept, and enabled, while a node client of this node still depends on it, because stopping it would cut off that node client. This is the case if its kubeconfig could not be restored, if an earlier run took it over, or if it is a kube-proxy or Cilium agent that uses Proreus. The configuration and the records of the original addresses are then kept too. `proreus install` or `proreus uninstall` finishes the work once the cause is gone.
+
+The binary is not restored: the administrator replaced it before running `install`, which never sees the old one. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
 
 Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions and the annotation, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
 
@@ -248,16 +254,19 @@ Install on a CP node first, so that the permissions exist for all nodes, and do 
 2. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
 3. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
 4. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
-5. Removes the annotation, the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
+5. Removes the annotation and `/etc/proreus/original` once all components work again. If one does not, Proreus keeps running, and the command can be run again.
+6. Removes the service and `/var/lib/proreus`. The configuration file, the binary and the permissions in the cluster stay.
+
+The original addresses are not recorded in `/var/lib/proreus`, because the service can write there: a compromised proxy could forge them, or put a symbolic link in their place, which the commands would follow as root and outside the [sandbox](#sandbox). `/etc/proreus` is read-only for the service, and lasts as long as the kubeconfigs in `/etc/kubernetes`. Version 0.1.0-rc.1 did use `/var/lib/proreus/original`. Those records are ignored, so the nodes that it took over get the address in `cluster-info`.
 
 Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list, and again while no known backend is healthy. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
-`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. It does not include the annotation for `proreus enable kube-proxy` either: `kubectl annotate node NAME proreus/listen=127.0.0.1:6543`. This covers:
+`install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. After joining, `proreus takeover` does the rest. It only needs a running Proreus and `/etc/proreus/config.toml`, and never changes the service or the permissions. A node that joined with a [discovery file](#optional-workers-join-with-a-discovery-file) needs it too, for the annotation. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
-- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and take over after joining with `postKubeadmCommands`.
+- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and run `proreus takeover` in `postKubeadmCommands`.
 - **Images** (such as ParticleOS): include Proreus at build time.
 
 ### Supported operating systems
