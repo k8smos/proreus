@@ -83,7 +83,7 @@ The service runs as root, because only root can read kubelet's credentials, but 
 | `ReadOnlyPaths=/` | Only the state directory `/var/lib/proreus` stays writable. `ProtectSystem=strict` is not enough: it leaves `/root` and `/home` writable |
 | `PrivateDevices=` | Root could otherwise write to the disks without any capability |
 | `InaccessiblePaths=` for `/dev` | `PrivateDevices=` keeps these directories of the host, such as shared memory and terminals |
-| `InaccessiblePaths=` for later mounts | Containers, volumes (also where CSI drivers stage them) and the runtime directories of users are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container, or in the runtime directory of root, would be a way out |
+| `InaccessiblePaths=` for later mounts | Containers, volumes (also where CSI drivers stage them), the images that containerd unpacks in `/var/lib/containerd`, and the runtime directories of users are mounted after Proreus starts, and such mounts are not read-only. A changed file in a privileged container, or in the runtime directory of root, would be a way out |
 | `RestrictAddressFamilies=` | A read-only file system does not prevent connecting to a Unix socket, and systemd and containerd obey root there. Netlink is needed to list the addresses of the node |
 | `SystemCallArchitectures=` | 32-bit system calls would avoid the limit on sockets |
 | `SystemCallFilter=` | io_uring would avoid it too: it can create sockets without the system call that is limited. Proreus does not use it. The calls fail with `EPERM` instead of ending the process |
@@ -209,7 +209,7 @@ The whole cluster shares it, so it cannot hold a different address for each kind
 
 Proreus is a single binary. It is not copied: the service runs it from where it is, so put it in its final place first. `proreus install [--seed ADDRESS]...`:
 
-1. Creates `/etc/proreus/config.toml`, unless it exists.
+1. Creates `/etc/proreus/config.toml`, unless it exists. An existing one is refused, before anything is changed, if the [sandbox](#sandbox) does not allow its settings: a port below 1024, which needs a capability, or a `saved_list` outside `/var/lib/proreus`.
 2. Checks that the port of the local endpoint is free, then installs and starts the systemd service.
 3. Checks that every component is running and can use the API through the local endpoint with its own credentials. Nothing has been taken over up to here.
 4. Checks that kubelet's credentials may read the API server list. If this is forbidden on a CP node, it applies `deploy/rbac.yaml` with `/etc/kubernetes/admin.conf`. On a worker, it only prints a warning.
@@ -218,7 +218,7 @@ Proreus is a single binary. It is not copied: the service runs it from where it 
 
 "Works" means that the new process keeps one connection to the local endpoint for 10 seconds. `Ready` alone proves nothing, because a node [stays `Ready`](results.md#tests-of-the-architecture-with-local-apiserver-lb) when kubelet bypasses Proreus. A static Pod is restarted by ending its process, after which kubelet starts it again; no container runtime tool is needed.
 
-If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A component that does not recover is reported, and does not stop the others from being restored. If the service existed before, its previous service file is written back and the service is restarted and checked, before the components are restarted. The binary is not restored: the administrator replaced it before running `install`, which never sees the old one. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
+If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A step that fails does not stop the others, and all failures are reported together. There is one exception: if the kubeconfig of a component cannot be restored, it still points at Proreus, so a service that this run created is kept, together with its configuration and the record of the original address. Removing it would cut off the component. `proreus uninstall` finishes the work once the cause is gone. If the service existed before, its previous service file is written back and the service is restarted and checked, before the components are restarted. The binary is not restored: the administrator replaced it before running `install`, which never sees the old one. Running `install` again is safe: it continues an interrupted run, and restarts the service, for example with a new binary.
 
 Install on a CP node first, so that the permissions exist for all nodes, and do CP nodes one at a time. A worker that was installed earlier picks up the list by itself once the permissions exist. Apart from these permissions and the annotation, the installer only changes its own node. Permissions that work already are not touched, so an administrator can also apply or adapt them beforehand.
 

@@ -14,7 +14,7 @@ Proreus reads `/etc/proreus/config.toml` when it starts. After a change, run `sy
 | `log_level` | `"info"` | `trace`, `debug`, `info`, `warn` or `error` |
 | `log_format` | `"text"` | `text` or `json` |
 
-The service has no capabilities, so `listen` and `metrics_listen` need a port from 1024 on.
+The service has no capabilities, so `listen` and `metrics_listen` need a port from 1024 on. `proreus install` refuses other ports, and a `saved_list` outside `/var/lib/proreus`, before it changes anything.
 
 To change `listen`, uninstall proreus first and install it again afterwards. Otherwise the components keep using the old address.
 

@@ -17,7 +17,7 @@ Proreus needs an identity to watch the EndpointSlice, and uses the client certif
 
 ## Why the first version accepts the risk on CP nodes
 
-- **Hiding single files would not solve it.** The proxy reads `controller-manager.conf` at startup to check the takeover, and these credentials alone are enough to take control of the cluster. Hiding only `admin.conf` and the CA key would suggest a protection that does not exist.
+- **Hiding single files would not solve it.** The proxy reads `controller-manager.conf` to check the takeover, not only at startup but, with [#12](https://github.com/k8smos/proreus/issues/12), every 5 minutes. It needs access to the file all the time, and these credentials alone are enough to take control of the cluster. Hiding only `admin.conf` and the CA key would suggest a protection that does not exist.
 - **The real solution is to run without root**, so that the proxy cannot read any of these files. This needs the dedicated certificate described above, and the check of the takeover has to work without reading the credentials. It is planned for a later version, see [#20](https://github.com/k8smos/proreus/issues/20).
 - **Leaving out CP nodes would cost too much.** Their components would again depend on the local API server alone, see [ADR-0004](0004-all-nodes-dedicated-port.md).
 - **The proxy is hard to attack.** It only listens on loopback, apart from the optional metrics, does not decrypt the traffic that it forwards, and is written in Rust without `unsafe` code of its own. This makes an attack less likely, but not less severe.

@@ -33,6 +33,12 @@ const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property M
     setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
+/// Makes a kubeconfig impossible to replace: nothing can be renamed over a mount.
+fn pin(kubeconfig: &str) -> String {
+    let path = format!("/etc/kubernetes/{kubeconfig}");
+    format!("mount --bind {path} {path}")
+}
+
 struct Cluster {
     /// `docker` or `podman`.
     runtime: String,
@@ -151,6 +157,7 @@ impl Cluster {
             "/dev/shm",
             "/run/containerd",
             "/run/user",
+            "/var/lib/containerd",
             "/var/lib/kubelet/plugins",
             "/var/lib/kubelet/pods",
         ] {
@@ -191,29 +198,71 @@ impl Cluster {
         }
     }
 
-    /// Updates a service that only works without the sandbox: it listens on a port
-    /// that needs a capability.
+    /// Settings that the sandbox does not allow are refused before any change.
+    fn check_refused_settings(&self, node: &str) {
+        const CONFIG: &str = "/etc/proreus/config.toml";
+        let config = self.run(node, &format!("cat {CONFIG}"));
+        for (setting, reason) in [
+            ("listen = \"127.0.0.1:443\"", "1024"),
+            ("metrics_listen = \"127.0.0.1:80\"", "1024"),
+            ("saved_list = \"/root/backends\"", "/var/lib/proreus"),
+        ] {
+            self.run(node, &format!("echo '{setting}' >> {CONFIG}"));
+            let error = self.refused(node, "proreus install");
+            assert!(error.contains(reason), "{error}");
+            self.refused(node, "ls /etc/systemd/system/proreus.service");
+            self.run(node, &format!("echo '{}' > {CONFIG}", config.trim()));
+        }
+    }
+
+    /// Updates the service while the kubeconfig cannot be replaced.
     fn check_failed_update(&self, node: &str) {
         const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
-        const LISTENS: &str = "ss -Hltnp 'sport = :443' | grep --count proreus";
         self.run(
             node,
-            "sysctl --write net.ipv4.ip_unprivileged_port_start=1024
-            echo 'listen = \"127.0.0.1:443\"' >> /etc/proreus/config.toml
-            printf '[Service]\nExecStart=/usr/local/bin/proreus\nStateDirectory=proreus\n' \
+            "printf '[Service]\nExecStart=/usr/local/bin/proreus\nStateDirectory=proreus\n' \
                 > /etc/systemd/system/proreus.service
             systemctl daemon-reload && systemctl start proreus",
         );
-        self.wait_for(node, LISTENS, "1");
         let service = self.run(node, SERVICE);
+        let kubelet_conf = self.run(node, KUBELET_CONF);
 
+        self.run(node, &pin("kubelet.conf"));
         let error = self.refused(node, "proreus install");
+        self.run(node, "umount /etc/kubernetes/kubelet.conf");
         assert!(error.contains("failed and was undone"), "{error}");
         assert!(error.contains("binary was not restored"), "{error}");
         assert_eq!(self.run(node, SERVICE), service);
+        assert_eq!(self.run(node, KUBELET_CONF), kubelet_conf);
         let reload = "systemctl show --property NeedDaemonReload --value proreus";
         assert_eq!(self.run(node, reload).trim(), "no");
-        assert_eq!(self.run(node, LISTENS).trim(), "1");
+        self.run(node, "systemctl is-active proreus");
+        self.run(node, "curl --insecure https://127.0.0.1:6543/readyz");
+    }
+
+    /// Fails an installation in a way that kubelet cannot be restored either: it
+    /// must not lose the service that it still uses.
+    fn check_failed_restore(&self, node: &str) {
+        let kubelet_conf = self.run(node, KUBELET_CONF);
+        self.run(node, &pin("scheduler.conf"));
+        let pin_later = format!(
+            "(until grep --quiet :6543 /etc/kubernetes/kubelet.conf; do sleep 0.1; done
+            {}) & proreus install",
+            pin("kubelet.conf")
+        );
+        let error = self.refused(node, &pin_later);
+        self.run(
+            node,
+            "umount /etc/kubernetes/kubelet.conf /etc/kubernetes/scheduler.conf",
+        );
+        assert!(error.contains("not everything recovered"), "{error}");
+        assert!(error.contains("the service was kept"), "{error}");
+        assert!(self.run(node, KUBELET_CONF).contains(":6543"));
+        self.run(node, "systemctl is-active proreus");
+
+        // The record of the original address is still there.
+        self.run(node, "proreus uninstall");
+        assert_eq!(self.run(node, KUBELET_CONF), kubelet_conf);
     }
 
     /// Checks what the sandbox could break without stopping the proxy.
@@ -318,6 +367,8 @@ fn installs_switches_and_uninstalls() {
         assert_eq!(cluster.run(node, KUBELET_CONF), kubelet_conf);
         cluster.refused(node, "systemctl is-active proreus");
     }
+    cluster.check_refused_settings(WORKER);
     cluster.check_failed_update(WORKER);
+    cluster.check_failed_restore(CONTROL_PLANE);
     cluster.wait_for(CONTROL_PLANE, READY_NODES, "2");
 }

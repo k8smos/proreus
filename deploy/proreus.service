@@ -1,7 +1,7 @@
 [Unit]
 Description=Node-local proxy for the Kubernetes API servers
 Wants=network-online.target
-# containerd creates the directory that is hidden below.
+# containerd creates its directories, which are hidden below.
 After=network-online.target containerd.service
 Before=kubelet.service
 
@@ -17,7 +17,7 @@ NoNewPrivileges=yes
 ReadOnlyPaths=/
 PrivateDevices=yes
 InaccessiblePaths=-/dev/hugepages -/dev/mqueue -/dev/pts -/dev/shm
-InaccessiblePaths=-/run/containerd -/run/user
+InaccessiblePaths=-/run/containerd -/run/user -/var/lib/containerd
 InaccessiblePaths=-/var/lib/kubelet/plugins -/var/lib/kubelet/pods
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
