@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use proreus::config::{CONFIG, Config};
+use proreus::forwarding::FixedValues;
 use proreus::takeover::kube_proxy;
 use proreus::{logging, takeover};
 use tokio::net::TcpListener;
@@ -79,9 +80,10 @@ async fn run(path: &str) -> Result<()> {
 
     let mut terminate = unix::signal(SignalKind::terminate())?;
     let mut interrupt = unix::signal(SignalKind::interrupt())?;
+    let fixed = FixedValues::default();
     let kubeconfig_dir = Path::new(takeover::KUBECONFIG_DIR);
     tokio::select! {
-        result = proreus::run(listener, config, kubeconfig_dir, takeover::CHECK_INTERVAL) => result?,
+        result = proreus::run(listener, config, fixed, kubeconfig_dir, takeover::CHECK_INTERVAL) => result?,
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

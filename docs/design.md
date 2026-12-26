@@ -103,19 +103,19 @@ What remains possible:
 
 ## Health check
 
-| Item | Default (all configurable) |
+| Item | Value |
 |---|---|
 | Request | `GET /readyz`, verified against the cluster CA |
-| Interval | 5 seconds, with random jitter |
+| Interval | 5 seconds by default, with random jitter |
 | Timeout | 3 seconds |
 | Becomes unhealthy | After 3 failures in a row |
 | Becomes healthy | After 2 successes in a row |
 
 - At startup, all backends count as healthy, without waiting for the first check. So does a backend that is added to the list later.
 - Checks use the credentials if there are any, and are anonymous otherwise. A 401 or 403 answer counts as healthy.
-- While no known backend is healthy, the interval drops to 1 second (also with jitter), to recover faster.
+- While no known backend is healthy, the interval drops to 1 second (also with jitter), to recover faster. A shorter configured interval stays as it is.
 - While etcd hangs, `/readyz` takes [2](results.md#in-the-lab) to [4 seconds](results.md#in-kind) to answer. A check that times out after the TLS handshake therefore counts as "not ready", not as "no response": the API server is alive, only slow.
-- A failure is detected after 10 to 25 seconds, depending on whether the checks are refused or time out. With 1,000 nodes, each backend receives about 200 checks per second, so large clusters should use a longer interval.
+- A failure is detected after 10 to 25 seconds, depending on whether the checks are refused or time out. With a longer interval, it takes 2 to 3 intervals, plus up to 9 seconds if the checks time out.
 - The EndpointSlice alone is not enough: after an API server dies, it is only removed when its lease expires, 15 seconds by default.
 
 ## Choosing backends and cutting connections
@@ -143,6 +143,30 @@ The rules in detail:
 - When the cause of a failure changes, the latest health check decides.
 - Nodes do not coordinate, so the balance is statistical. With 100 workers, 3 backends and one connection per worker, each backend gets about 33 ± 5.
 - Setting `--goaway-chance` on the API servers is recommended, so that connections gradually spread again after a backend recovers.
+
+## Fixed values
+
+Only the interval of the health checks is a setting, because the right value depends on the size of the cluster: with 1,000 nodes and 5 seconds, each backend receives about 200 checks per second, so large clusters should use a longer interval. The other values depend on how the API server, kubelet and TCP behave, which is the same in every cluster, and some combinations would harm it. They are fixed:
+
+| Value | | Reason |
+|---|---|---|
+| Interval while no known backend is healthy | 1 second | Nothing better can be used until a check succeeds, so finding a backend quickly matters more than the load |
+| Timeout of a check | 3 seconds | An API server that works normally answers much faster, so one that takes longer should not get new connections. Longer would delay noticing a backend that does not respond, by three times the difference |
+| Failures until unhealthy | 3 | One or two failed checks can be a brief disturbance, and connections may be cut once a backend is unhealthy. Each further check would delay noticing a real failure by an interval |
+| Successes until healthy | 2 | A single good answer may be chance while an API server starts or is unstable. More would keep a backend that works out of use |
+| Limit for connecting | 2 seconds | Connecting normally takes milliseconds, and Linux repeats a lost first packet after 1 second, so one loss is tolerated. A node client waits this long for each dead backend that is tried |
+| Unacknowledged data (`TCP_USER_TIMEOUT`) | 30 seconds | Longer than health checks need to notice a failure with the default interval, so that it only acts when they do not see it |
+| Connections stay on a backend that is not ready | 15 seconds | Longer than a brief failure of `/readyz`, but with the default interval short enough that nodes do not become `NotReady` |
+| Connections stay on a removed backend, at least | 30 seconds | Meant to outlast a brief change of the list while a CP node recovers. How long such a change lasts was not measured |
+
+A longer interval has a price, because the fixed times do not grow with it. From about 10 seconds:
+
+- `TCP_USER_TIMEOUT` can close a connection before the health checks notice the failure.
+- A node that hangs on a backend that is not ready can become `NotReady` before its connections are cut.
+
+The last two values are explained in [Choosing backends](#choosing-backends-and-cutting-connections). A configuration that still contains a removed setting is rejected, like any unknown setting, so that nobody relies on a value that has no effect.
+
+Tests pass shorter times to the proxy directly, not through the configuration.
 
 ## Threads and copying
 
