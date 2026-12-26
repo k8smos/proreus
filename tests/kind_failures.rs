@@ -252,15 +252,8 @@ impl Cluster {
         }
     }
 
-    /// A metric of every backend in the list of a node, by address.
     fn backends(&self, node: &str, metric: &str) -> Vec<(String, usize)> {
-        let prefix = format!("proreus_backend_{metric}{{backend=\"");
-        let metrics = self.run(node, METRICS);
-        let backends = metrics.lines().filter_map(|line| {
-            let (address, value) = line.strip_prefix(&prefix)?.split_once(":6443\"} ")?;
-            Some((address.into(), value.parse().unwrap()))
-        });
-        backends.collect()
+        parse_backends(&self.run(node, METRICS), metric)
     }
 
     /// Waits until the backend list has exactly these addresses, and all are healthy.
@@ -287,14 +280,18 @@ impl Cluster {
         });
     }
 
-    /// Connects kubelet again, and checks that the connection goes to `address`.
+    /// Opens a connection to the local endpoint, and checks that `address` is in use
+    /// then. Restarting a node client would prove less: it opens several connections,
+    /// and may only keep one to another backend.
     fn assert_new_connections_use(&self, node: &str, address: &str) {
-        self.run(node, "systemctl restart kubelet");
-        wait_until(LIMIT, || {
-            let backends = self.backends(node, "connections");
-            let used = backends.iter().any(|(a, n)| a == address && *n > 0);
-            check(used, format!("{node}: {address} is not used: {backends:?}"))
-        });
+        let script = format!(
+            "exec bash -ec 'exec 3<>/dev/tcp/{}; sleep 1; {METRICS}'",
+            LOCAL_ENDPOINT.replace(':', "/")
+        );
+        let metrics = self.run(node, &script);
+        let backends = parse_backends(&metrics, "connections");
+        let used = backends.iter().any(|(a, n)| a == address && *n > 0);
+        assert!(used, "{node}: {address} is not used: {backends:?}");
     }
 
     /// Spreads all connections again, so that every failure hits some of them: CP
@@ -503,6 +500,16 @@ impl Drop for Cluster {
 
 fn nodes() -> impl Iterator<Item = &'static str> {
     CP_NODES.into_iter().chain(WORKERS)
+}
+
+/// A metric of every backend in the list, by address.
+fn parse_backends(metrics: &str, metric: &str) -> Vec<(String, usize)> {
+    let prefix = format!("proreus_backend_{metric}{{backend=\"");
+    let backends = metrics.lines().filter_map(|line| {
+        let (address, value) = line.strip_prefix(&prefix)?.split_once(":6443\"} ")?;
+        Some((address.into(), value.parse().unwrap()))
+    });
+    backends.collect()
 }
 
 /// Runs `action` for all nodes at the same time.
