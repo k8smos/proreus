@@ -282,8 +282,8 @@ impl Cluster {
         self.run(node, "systemctl restart proreus");
         let log = "journalctl _SYSTEMD_INVOCATION_ID=$(systemctl show \
             --property InvocationID --value proreus)";
-        let loaded = format!("{log} | grep --count 'loaded credentials'");
-        self.wait_for(node, &loaded, "1");
+        let received = format!("{log} | grep --count 'received the API server list'");
+        self.wait_for(node, &received, "1");
         let log = self.run(node, log);
         for failure in ["bypasses proreus", "cannot read the saved list"] {
             assert!(!log.contains(failure), "{log}");

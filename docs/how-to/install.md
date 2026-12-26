@@ -49,7 +49,9 @@ grep server: /etc/kubernetes/kubelet.conf
 
 The address is now `https://127.0.0.1:6543`. The log should contain `received the API server list`. If it says that access is forbidden instead, install proreus on a control plane node, or apply [deploy/rbac.yaml](../../deploy/rbac.yaml).
 
-The log of the first installation also contains warnings that components bypass proreus. They are from before the takeover.
+The log of the first installation also contains warnings that components bypass proreus. They are from before the takeover. Within 5 minutes, the log says that the components use proreus.
+
+Proreus repeats this check every 5 minutes. If a component bypasses it later, for example because the node joined again, the log contains a new warning, and the [metric](../reference/metrics.md) `proreus_takeover_in_place` changes to 0. Run `proreus install` again to repair it.
 
 Once all nodes have proreus, [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) as well.
 

@@ -55,6 +55,9 @@ It does not include:
 2. Once there are usable credentials, watch the `default/kubernetes` EndpointSlice, which is authoritative from then on.
 3. Write every update to the saved list.
 4. When the watch breaks or the list becomes empty, keep the last usable list.
+5. While no known backend is healthy, resolve the seeds again, at most every 30 seconds once an address is found, and check what they resolve to. This does not change the backend list. A backend found this way is treated like a healthy removed backend once it has passed its health checks, and is not used before.
+
+The list can be wrong, and the watch that would correct it goes through Proreus itself. If only dead backends were used, the correction would never arrive, and the node would stay cut off until Proreus restarts. This is why healthy removed backends stay in use, see [Choosing backends](#choosing-backends-and-cutting-connections), and why the seeds are the last way back.
 
 The ClusterIP of the `kubernetes` Service is not used, because it needs kube-proxy or Cilium to work first.
 
@@ -108,14 +111,22 @@ What remains possible:
 | Becomes unhealthy | After 3 failures in a row |
 | Becomes healthy | After 2 successes in a row |
 
-- At startup, all backends count as healthy, without waiting for the first check.
+- At startup, all backends count as healthy, without waiting for the first check. So does a backend that is added to the list later.
 - Checks use the credentials if there are any, and are anonymous otherwise. A 401 or 403 answer counts as healthy.
-- While no backend is healthy, the interval drops to 1 second (also with jitter), to recover faster.
+- While no known backend is healthy, the interval drops to 1 second (also with jitter), to recover faster.
 - While etcd hangs, `/readyz` takes [2](results.md#in-the-lab) to [4 seconds](results.md#in-kind) to answer. A check that times out after the TLS handshake therefore counts as "not ready", not as "no response": the API server is alive, only slow.
 - A failure is detected after 10 to 25 seconds, depending on whether the checks are refused or time out. With 1,000 nodes, each backend receives about 200 checks per second, so large clusters should use a longer interval.
 - The EndpointSlice alone is not enough: after an API server dies, it is only removed when its lease expires, 15 seconds by default.
 
 ## Choosing backends and cutting connections
+
+Backends are chosen in this order:
+
+1. Healthy backends in the list, as described below for each kind of node
+2. Healthy removed backends
+3. Unhealthy backends in the list (fail-open)
+
+The rules in detail:
 
 - **Worker node**: each new connection goes to the healthy backend with the fewest connections from this node, at random between equals. Always taking the first one would make all nodes [gather on one backend](results.md#tests-of-the-architecture-with-local-apiserver-lb).
 - **CP node**: the local backend (whose address belongs to this node) comes first. While it is unhealthy, the rules for workers apply. Once it recovers, new connections return to it; connections that moved elsewhere are not cut.
@@ -124,9 +135,10 @@ What remains possible:
 - An unhealthy backend gets no new connections. What happens to its existing ones depends on the cause:
   - **No response** (connection refused, or no TLS handshake before the timeout): cut them at once, so that node clients reconnect.
   - **Not ready** (`/readyz` fails, or does not answer in time after the TLS handshake): keep them, and cut them if the backend has not recovered after 15 seconds. This avoids mass reconnects while an API server is [briefly unstable](results.md#in-kind). It must not take longer: a node that hangs on such a backend becomes `NotReady` about 50 seconds after its last heartbeat.
-- A backend that leaves the list gets no new connections. Its existing ones are cut if it has not returned after 30 seconds, so that a brief change of the list causes no reconnects: while a CP node recovers, the EndpointSlice can [miss backends that still work](results.md#tests-of-the-architecture-with-local-apiserver-lb). Health checks go on during that time, so that connections to a dead backend are still cut at once. Without them, they [hung for 30 seconds](results.md#in-the-lab).
+- A backend that leaves the list gets no new connections as long as a healthy one in the list can be reached. It is dropped, and its existing connections are cut, once it has been gone for 30 seconds and a healthy backend in the list has passed its latest health check since it was listed. Counting as healthy is not enough: a dead backend may only be noticed after the 30 seconds. This also applies to unhealthy removed backends, because nothing better is known yet.
+- The 30 seconds are there so that a brief change of the list causes no reconnects: while a CP node recovers, the EndpointSlice can [miss backends that still work](results.md#tests-of-the-architecture-with-local-apiserver-lb). Health checks go on until the backend is dropped, so that connections to a dead backend are still cut at once. Without them, they [hung for 30 seconds](results.md#in-the-lab).
 - Forwarded connections set `TCP_USER_TIMEOUT` to 30 seconds: a connection is closed when sent data stays unacknowledged for that long. This covers network failures that health checks do not see.
-- When no backend is healthy, fail open: keep forwarding and cut nothing. A CP node still tries its local backend first. Once a backend recovers, connections to the ones that are still unhealthy are cut.
+- When no known backend is healthy, fail open: keep forwarding and cut nothing. A CP node still tries its local backend first. Once a backend recovers, connections to the ones that are still unhealthy are cut.
 - When etcd has no quorum, a CP node that reboots [starts etcd late](results.md#on-flatcar), because kubelet waits for an API server that hangs. Proreus does not handle this case: it only happens while the cluster is down anyway, and refusing connections to an API server that is not ready would make the rules more complex.
 - When the cause of a failure changes, the latest health check decides.
 - Nodes do not coordinate, so the balance is statistical. With 100 workers, 3 backends and one connection per worker, each backend gets about 33 ± 5.
@@ -151,7 +163,15 @@ Notes:
 - For new clusters, adding `127.0.0.1` and `localhost` to `certSANs` at `kubeadm init` is recommended. It is not required when only kubelet is taken over.
 - There is no takeover through `/etc/hosts`: it can change the IP but not the port, tools such as cloud-init may revert it, and running hostNetwork Pods [do not see the change](results.md#tests-of-the-architecture-with-local-apiserver-lb).
 
-Proreus checks once, at startup, whether the takeover of these files is still in place, and logs a warning if not. It never changes them by itself, and skips files that do not exist yet. There is no periodic check: mainly a new kubelet bootstrap would change them, which is rare. The price is that such a change is only noticed at the next start. The first `install` on a node also logs these warnings, because the service starts before the takeover.
+Joining again or a new kubelet bootstrap can undo the takeover at any time. So Proreus checks these files at startup and then every 5 minutes, and reports what it finds, but never changes them by itself:
+
+- It logs each change of state once: a warning when a node client bypasses Proreus or its file cannot be read, and an info message when the file points at the local endpoint again. The [metric](#observability) shows the current state.
+- A file is only read again when its modification time has changed, or when it could not be read before, so the check costs next to nothing.
+- Files that do not exist are skipped, as on a node that has not joined yet.
+- Only the file is checked, not the running process: a node client may not have read a changed file yet.
+- The interval is not a setting, because no other value would help more.
+
+An `install` that changes these files also logs the warnings, because the service starts before the takeover. The next check, up to 5 minutes later, reports that the takeover is in place.
 
 ## Joining
 
@@ -230,7 +250,7 @@ Install on a CP node first, so that the permissions exist for all nodes, and do 
 4. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
 5. Removes the annotation, the service and `/var/lib/proreus` once all components work again. If one does not, Proreus keeps running, and `uninstall` can be run again. The configuration file, the binary and the permissions in the cluster stay.
 
-Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list. Seeds that resolve to loopback are always rejected.
+Without seeds, `install` uses the original address in `kubelet.conf` (the cluster endpoint on workers, usually the local API server on CP nodes), until the EndpointSlice provides the real list, and again while no known backend is healthy. Seeds that resolve to loopback are always rejected.
 
 ### Deploying without `install`
 
@@ -298,9 +318,11 @@ Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`,
 | `proreus_backend_connect_failures_total{backend}` | Failed attempts to connect to it |
 | `proreus_rejected_connections_total` | Connections closed because no backend was reachable |
 | `proreus_backend_list_received_timestamp_seconds` | When the cluster last sent the backend list, 0 if it has not since the start. It only sends the list when it changes or when the watch starts again |
+| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist |
 
 - The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
 - Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.
+- The metrics for each backend only cover the backend list. When every listed backend is unhealthy but connections are not rejected, a removed backend may be in use.
 - The format is written without a library, because there are only a few plain numbers. Histograms, such as for latency, would be a reason to use one.
 
-A takeover that is no longer in place at startup is logged as a warning.
+A takeover that is no longer in place is also logged as a warning, see [Takeover](#takeover).

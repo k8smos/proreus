@@ -8,7 +8,7 @@ Proreus reads `/etc/proreus/config.toml` when it starts. After a change, run `sy
 |---|---|---|
 | `listen` | `"127.0.0.1:6543"` | Where node components connect. It must be a loopback address. |
 | `metrics_listen` | Not set | Where to serve [metrics](metrics.md). They are off without it. |
-| `seeds` | Required | IPs or host names of API servers, with an optional port (6443 by default). Used until the cluster provides the list. |
+| `seeds` | Required | IPs or host names of API servers, with an optional port (6443 by default). Used until the cluster provides the list, and again while no known API server is healthy. |
 | `kubeconfig` | `"/etc/kubernetes/kubelet.conf"` | The identity for health checks and for reading the list of API servers. Its `server` is ignored. The file, and the files it refers to, must belong to root or be readable by everyone. |
 | `saved_list` | `"/var/lib/proreus/backends"` | Where to keep the last known list for the next start. The service can only write below `/var/lib/proreus`. |
 | `log_level` | `"info"` | `trace`, `debug`, `info`, `warn` or `error` |
@@ -37,4 +37,4 @@ How often proreus requests `/readyz` from each API server, and what follows from
 | `dial_timeout_ms` | `2000` | Limit for connecting to an API server, before the next one is tried |
 | `tcp_user_timeout_ms` | `30000` | Closes a connection when sent data stays unacknowledged for this long |
 | `not_ready_grace_ms` | `15000` | How long connections stay on an API server that is alive but not ready |
-| `removed_grace_ms` | `30000` | How long connections stay on an API server that left the list |
+| `removed_grace_ms` | `30000` | How long connections stay on an API server that left the list. They stay longer until a healthy one in the list passes its checks |

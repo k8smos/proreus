@@ -55,15 +55,15 @@ _Avoid_: lease, which is how a node or an API server shows that it is alive
 ### Lists of backends
 
 **Seed**:
-An initial address given by the user, only used to find the first backend. It is not authoritative.
+An address given by the user, only used to find the first backend, and again while no known backend is healthy. It is not authoritative.
 _Avoid_: static backend, default server
 
 **Backend list**:
-All backends known at the moment. The `default/kubernetes` EndpointSlice is the authority.
+The backends that the cluster names at the moment, or the saved list and the seeds until it has done so. The `default/kubernetes` EndpointSlice is the authority.
 _Avoid_: pool, member list
 
 **Removed backend**:
-A backend that has left the backend list, but that Proreus still knows.
+A backend that Proreus still knows although it has left the backend list. One that was found by trying the seeds again counts as removed too.
 _Avoid_: dead backend, old backend
 
 **Saved list**:
@@ -81,7 +81,7 @@ A backend that passes the health check thresholds and can receive new connection
 _Avoid_: alive, ready
 
 **Fail-open**:
-The state in which no backend is healthy, but traffic is still forwarded and existing connections stay.
+The state in which no known backend is healthy, but traffic is still forwarded and existing connections stay.
 _Avoid_: panic mode
 
 ### Installation

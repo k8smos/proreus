@@ -40,6 +40,30 @@ pub fn restore_step(current: &Address, listen: SocketAddr, connected: bool) -> S
     }
 }
 
+/// Whether the takeover of a node client is still in place, judged by its kubeconfig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverState {
+    InPlace,
+    Bypassed,
+    /// The kubeconfig cannot be read.
+    Unknown,
+}
+
+/// `current` is `None` if the kubeconfig cannot be read.
+pub fn takeover_state(current: Option<&Address>, listen: SocketAddr) -> TakeoverState {
+    match current {
+        Some(address) if address.uses(listen) => TakeoverState::InPlace,
+        Some(_) => TakeoverState::Bypassed,
+        None => TakeoverState::Unknown,
+    }
+}
+
+/// Whether to log a state. `previous` is `None` at the first check of a
+/// kubeconfig, when a takeover that is in place is only what is expected.
+pub fn is_news(previous: Option<TakeoverState>, current: TakeoverState) -> bool {
+    current != previous.unwrap_or(TakeoverState::InPlace)
+}
+
 /// How long each connection of a node client has been open.
 #[derive(Default)]
 pub struct OpenConnections {
@@ -102,6 +126,40 @@ mod tests {
             (&original, false, Step::Nothing),
         ] {
             assert_eq!(restore_step(current, listen, connected), expected);
+        }
+    }
+
+    #[test]
+    fn takeover_is_only_in_place_at_the_local_endpoint() {
+        let listen = LISTEN.parse().unwrap();
+        for (server, expected) in [
+            ("https://127.0.0.1:6543", TakeoverState::InPlace),
+            ("https://127.0.0.1:6443", TakeoverState::Bypassed),
+            ("https://api.example.com:6443", TakeoverState::Bypassed),
+        ] {
+            let state = takeover_state(Some(&address(server)), listen);
+            assert_eq!(state, expected, "{server}");
+        }
+        assert_eq!(takeover_state(None, listen), TakeoverState::Unknown);
+    }
+
+    #[test]
+    fn only_a_change_of_the_takeover_is_news() {
+        use TakeoverState::{Bypassed, InPlace, Unknown};
+
+        for (previous, current, expected) in [
+            (None, InPlace, false),
+            (None, Bypassed, true),
+            (None, Unknown, true),
+            (Some(InPlace), InPlace, false),
+            (Some(InPlace), Bypassed, true),
+            (Some(Bypassed), Bypassed, false),
+            (Some(Bypassed), InPlace, true),
+            (Some(Unknown), Unknown, false),
+            (Some(Unknown), Bypassed, true),
+        ] {
+            let news = is_news(previous, current);
+            assert_eq!(news, expected, "{previous:?} to {current:?}");
         }
     }
 
