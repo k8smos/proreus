@@ -126,7 +126,7 @@ Only the interval of the health checks is a setting, because the right value dep
 | Value | | Reason |
 |---|---|---|
 | Interval while no known backend is healthy | 1 second | Nothing better can be used until a check succeeds, so finding a backend quickly matters more than the load |
-| Timeout of a check | 3 seconds | Without a TLS handshake in this time, a backend counts as "no response". Longer than the 2 seconds after which the API server gives up its own check of etcd, so that a slow one is [rarely mistaken](results.md#in-the-lab) for a dead one. Longer still would delay noticing a dead one |
+| Timeout of a check | 3 seconds | An API server that works normally answers much faster, so one that takes longer should not get new connections. Longer would delay noticing a backend that does not respond, by three times the difference |
 | Failures until unhealthy | 3 | One or two failed checks can be a brief disturbance, and connections may be cut once a backend is unhealthy. Each further check would delay noticing a real failure by an interval |
 | Successes until healthy | 2 | A single good answer may be chance while an API server starts or is unstable. More would keep a backend that works out of use |
 | Limit for connecting | 2 seconds | Connecting normally takes milliseconds, and Linux repeats a lost first packet after 1 second, so one loss is tolerated. A node client waits this long for each dead backend that is tried |
