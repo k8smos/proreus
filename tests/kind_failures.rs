@@ -1,4 +1,4 @@
-//! Breaks control plane nodes of a real cluster, and checks that node clients keep
+//! Breaks CP nodes of a real cluster, and checks that node clients keep
 //! working through proreus.
 //!
 //! Takes about 20 minutes and 4 GB of memory, so it runs every day instead of on
@@ -11,8 +11,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::io::Write;
-use std::panic::{self, AssertUnwindSafe};
+use std::cell::RefCell;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, thread};
@@ -43,13 +42,24 @@ const LOCAL_ENDPOINT: &str = "127.0.0.1:6543";
 const KUBECTL: &str = "kubectl --server=https://127.0.0.1:6443 --request-timeout=5s";
 const METRICS: &str = "curl --silent --max-time 3 http://127.0.0.1:6544/metrics";
 
-const LIMIT: Duration = Duration::from_secs(120);
-/// How long connections to a failed backend may last: 27 seconds until it is
+const STOP_API_SERVER: &str = "mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/";
+const START_API_SERVER: &str = "mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/";
+const PAUSE_ETCD: &str = "pkill --signal STOP --exact etcd";
+const RESUME_ETCD: &str = "pkill --signal CONT --exact etcd";
+/// Drops packets instead of disconnecting the container, which would change its address.
+const CUT_NETWORK: &str = "iptables --insert INPUT --in-interface eth0 --jump DROP
+    iptables --insert OUTPUT --out-interface eth0 --jump DROP";
+const RESTORE_NETWORK: &str = "iptables --delete INPUT --in-interface eth0 --jump DROP
+    iptables --delete OUTPUT --out-interface eth0 --jump DROP";
+
+/// For everything that has no limit in the design, such as the start of a CP node.
+const RECOVERY_LIMIT: Duration = Duration::from_secs(240);
+/// How long connections to a failed backend may last: up to 25 seconds until it is
 /// unhealthy, 15 more if it still responds, and some time to look.
 const CUT_LIMIT: Duration = Duration::from_secs(60);
 /// A node becomes `NotReady` 50 seconds after its last heartbeat. If the leading
 /// controller-manager fails as well, it takes about 15 seconds longer.
-const FAILURE: Duration = Duration::from_secs(90);
+const FAILURE_DURATION: Duration = Duration::from_secs(90);
 /// Long enough that every backend is unhealthy.
 const OUTAGE: Duration = Duration::from_secs(30);
 
@@ -69,6 +79,8 @@ struct Cluster {
 
 impl Cluster {
     fn create() -> Self {
+        use std::io::Write;
+
         let cluster = Self {
             runtime: env::var("KIND_EXPERIMENTAL_PROVIDER").unwrap_or("docker".into()),
             kubeconfig: tempfile::tempdir().unwrap(),
@@ -148,7 +160,7 @@ impl Cluster {
                 "echo 'metrics_listen = \"127.0.0.1:6544\"' >> /etc/proreus/config.toml
                 systemctl restart proreus",
             );
-            wait_until(LIMIT, || {
+            wait_until(RECOVERY_LIMIT, || {
                 let output = self.try_run(node, METRICS);
                 check(output.status.success(), format!("{node}: {output:?}"))
             });
@@ -190,7 +202,7 @@ impl Cluster {
     }
 
     fn wait_until_ready(&self) {
-        wait_until(LIMIT, || {
+        wait_until(RECOVERY_LIMIT, || {
             let readiness = self.try_readiness()?;
             let ready = readiness.iter().filter(|node| node.status == "True");
             let all = ready.count() == nodes().count();
@@ -218,13 +230,18 @@ impl Cluster {
                     --output jsonpath='{{range .items[*]}}{{.metadata.name}} {{.spec.renewTime}}\
                     {{\"\\n\"}}{{end}}'"
             );
-            let output = self.run(OBSERVER, &script);
-            output.lines().map(String::from).collect::<Vec<_>>()
+            let output = self.try_run(OBSERVER, &script);
+            let leases = String::from_utf8(output.stdout).unwrap();
+            let leases: Vec<_> = leases.lines().map(String::from).collect();
+            let complete = output.status.success() && leases.len() == nodes().count();
+            check(complete, format!("{leases:?}, {:?}", output.stderr))?;
+            Ok::<_, String>(leases)
         };
-        let before = leases();
-        assert_eq!(before.len(), nodes().count(), "{before:?}");
-        wait_until(LIMIT, || {
-            let now = leases();
+        let before = RefCell::new(None);
+        wait_until(RECOVERY_LIMIT, || {
+            let now = leases()?;
+            let mut before = before.borrow_mut();
+            let before = before.get_or_insert_with(|| now.clone());
             let renewed = before.iter().all(|lease| !now.contains(lease));
             check(renewed, format!("before: {before:?}, now: {now:?}"))
         });
@@ -241,7 +258,7 @@ impl Cluster {
                 "ss -Htnp state established | grep '\"{program}\"' | awk '{{print $4}}' \
                     | grep -E ':(6443|6543)$' | sort --unique"
             );
-            wait_until(LIMIT, || {
+            wait_until(RECOVERY_LIMIT, || {
                 let addresses = self.run(node, &script);
                 let expected = addresses.trim() == LOCAL_ENDPOINT;
                 check(
@@ -259,7 +276,7 @@ impl Cluster {
     /// Waits until the backend list has exactly these addresses, and all are healthy.
     /// One that returns to the list is not used before.
     fn wait_for_backends(&self, node: &str, addresses: &[String]) {
-        wait_until(LIMIT, || {
+        wait_until(RECOVERY_LIMIT, || {
             let backends = self.backends(node, "healthy");
             let expected = backends.len() == addresses.len()
                 && backends
@@ -278,6 +295,25 @@ impl Cluster {
             let none = output.stdout.is_empty() && output.stderr.is_empty();
             check(none, format!("{node}: {output:?}"))
         });
+    }
+
+    /// Checks why proreus cut the connections of the workers. They could also have
+    /// ended without it, or later because of another rule.
+    fn assert_cut_because(&self, reason: &str, address: &str) {
+        for node in WORKERS {
+            let log = self.run(
+                node,
+                "journalctl --sync
+                journalctl --output cat _SYSTEMD_INVOCATION_ID=$(systemctl show \
+                    --property InvocationID --value proreus)",
+            );
+            let cut = log.lines().any(|line| {
+                line.contains("cutting connections")
+                    && line.contains(&format!("backend={address}:6443 "))
+                    && line.contains(&format!("reason=\"{reason}\""))
+            });
+            assert!(cut, "{node}: not cut because of {reason:?}: {log}");
+        }
     }
 
     /// Opens a connection to the local endpoint, and checks that `address` is in use
@@ -305,7 +341,7 @@ impl Cluster {
         for_each(nodes(), |node| {
             self.wait_for_node_clients(node);
             let local = self.address(node);
-            wait_until(LIMIT, || {
+            wait_until(RECOVERY_LIMIT, || {
                 let backends = self.backends(node, "connections");
                 let is_worker = WORKERS.contains(&node);
                 let expected = backends.len() == addresses.len()
@@ -339,7 +375,7 @@ impl Cluster {
         self.run(BROKEN, script);
         for_each(nodes(), |node| self.wait_for_cut(node, &address));
 
-        thread::sleep(FAILURE.saturating_sub(start.elapsed()));
+        thread::sleep(FAILURE_DURATION.saturating_sub(start.elapsed()));
         self.assert_stayed_ready(&readiness, None);
         for_each(nodes(), |node| {
             self.wait_for_cut(node, &address);
@@ -348,37 +384,30 @@ impl Cluster {
     }
 
     fn check_stopped_api_server(&self) {
-        self.check_failed_backend("mv /etc/kubernetes/manifests/kube-apiserver.yaml /root/");
-        self.run(
-            BROKEN,
-            "mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/",
-        );
+        self.check_failed_backend(STOP_API_SERVER);
+        self.run(BROKEN, START_API_SERVER);
         self.assert_recovers();
     }
 
     fn check_paused_etcd(&self) {
-        self.check_failed_backend("pkill --signal STOP --exact etcd");
-        self.run(BROKEN, "pkill --signal CONT --exact etcd");
+        self.check_failed_backend(PAUSE_ETCD);
+        self.assert_cut_because("not ready", &self.address(BROKEN));
+        self.run(BROKEN, RESUME_ETCD);
         self.assert_recovers();
     }
 
     /// The other nodes do not notice. The CP node itself is lost until the network
     /// is back.
     fn check_cut_network(&self) {
-        let rules = |action| {
-            format!(
-                "iptables {action} INPUT --in-interface eth0 --jump DROP
-                iptables {action} OUTPUT --out-interface eth0 --jump DROP"
-            )
-        };
         let readiness = self.readiness();
         let address = self.address(BROKEN);
-        self.run(BROKEN, &rules("--insert"));
+        self.run(BROKEN, CUT_NETWORK);
         for_each(nodes().filter(|node| *node != BROKEN), |node| {
             self.wait_for_cut(node, &address);
         });
+        self.assert_cut_because("no response", &address);
         // By now, any other node that lost the API would not be ready either.
-        wait_until(LIMIT, || {
+        wait_until(RECOVERY_LIMIT, || {
             let readiness = self.try_readiness()?;
             let lost = readiness
                 .iter()
@@ -387,7 +416,9 @@ impl Cluster {
         });
         self.assert_stayed_ready(&readiness, Some(BROKEN));
 
-        self.run(BROKEN, &rules("--delete"));
+        self.run(BROKEN, RESTORE_NETWORK);
+        self.wait_until_ready();
+        self.wait_for_node_clients(BROKEN);
         self.assert_recovers();
         for_each(nodes(), |node| self.wait_for_node_clients(node));
         self.assert_stayed_ready(&readiness, Some(BROKEN));
@@ -443,8 +474,9 @@ impl Cluster {
         self.runtime(&[["start"].as_slice(), &CP_NODES].concat());
         assert_eq!(CP_NODES.map(|node| self.address(node)), addresses);
 
-        self.wait_until_ready();
+        // The API may still show the state from before.
         self.wait_for_heartbeats();
+        self.wait_until_ready();
         for_each(nodes(), |node| {
             self.wait_for_backends(node, &addresses);
             self.wait_for_node_clients(node);
@@ -453,16 +485,16 @@ impl Cluster {
     }
 
     /// Repairs what a failed test left behind, so that it does not affect the next one.
+    /// It cannot add a CP node again, so that test comes last.
     fn undo(&self) {
         let _ = Command::new(&self.runtime)
             .arg("start")
             .args(CP_NODES)
             .output();
         for script in [
-            "mv /root/kube-apiserver.yaml /etc/kubernetes/manifests/",
-            "pkill --signal CONT --exact etcd",
-            "iptables --delete INPUT --in-interface eth0 --jump DROP",
-            "iptables --delete OUTPUT --out-interface eth0 --jump DROP",
+            START_API_SERVER,
+            RESUME_ETCD,
+            RESTORE_NETWORK,
             "systemctl restart kubelet",
         ] {
             self.try_run(BROKEN, script);
@@ -542,8 +574,8 @@ fn node_clients_survive_failures() {
         ("API server stopped", Cluster::check_stopped_api_server),
         ("etcd paused", Cluster::check_paused_etcd),
         ("network of a CP node cut", Cluster::check_cut_network),
-        ("CP node removed and added", Cluster::check_replaced_cp_node),
         ("all CP nodes restarted", Cluster::check_restarted_cp_nodes),
+        ("CP node removed and added", Cluster::check_replaced_cp_node),
     ];
     let cluster = Cluster::create();
     cluster.install();
@@ -551,18 +583,23 @@ fn node_clients_survive_failures() {
     let results = FAILURES.map(|(name, test)| {
         println!("=== {name}");
         let start = Instant::now();
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            cluster.settle();
-            test(&cluster);
-        }));
+        // A thread, so that a panic does not end the other tests.
+        let result = thread::scope(|scope| {
+            let test = scope.spawn(|| {
+                cluster.settle();
+                test(&cluster);
+            });
+            test.join()
+        });
         if result.is_err() {
             cluster.print_state();
             cluster.undo();
         }
-        let result = if result.is_ok() { "passed" } else { "FAILED" };
-        format!("{result} after {} s: {name}", start.elapsed().as_secs())
+        (name, result.is_ok(), start.elapsed().as_secs())
     });
-    let report = results.join("\n");
-    println!("{report}");
-    assert!(!report.contains("FAILED"), "\n{report}");
+    for (name, passed, seconds) in results {
+        let result = if passed { "passed" } else { "FAILED" };
+        println!("{result} after {seconds} s: {name}");
+    }
+    assert!(results.iter().all(|(_, passed, _)| *passed));
 }
