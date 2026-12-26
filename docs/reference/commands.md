@@ -35,7 +35,7 @@ The command changes the following:
 
 It refuses settings that the [service does not allow](configuration.md) before it changes anything.
 
-If a step fails, these changes are undone. A service that existed before gets its previous file back, and is running and enabled only if it was before. If something cannot be undone, the rest still is, and the message lists all failures. A service that did not run before is kept while a component of this node still depends on it, including kube-proxy and Cilium: run `proreus install` or `proreus uninstall` once the cause is gone. The Role and the RoleBinding stay, and a binary that was overwritten before the command ran is not restored.
+If a step fails, these changes are undone. A service that existed before gets its previous file back, and is running and enabled only if it was before. If something cannot be undone, the rest still is, and the message lists all failures. A service that did not run before is kept while a component of this node still depends on it, including kube-proxy and Cilium: once the cause is gone, run `proreus install` again, or `proreus uninstall` after switching back kube-proxy and Cilium. The Role and the RoleBinding stay, and a binary that was overwritten before the command ran is not restored.
 
 ## `proreus uninstall`
 

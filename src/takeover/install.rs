@@ -218,8 +218,9 @@ impl PreviousService {
             self.restart(failures).await;
         }
         failures.add(format!(
-            "the service was kept, because {} still needs it: \
-            run `proreus install` or `proreus uninstall` once the cause is gone",
+            "the service was kept, because {} still needs it. \
+            Once the cause is gone, run `proreus install` again. Or run `proreus uninstall`, \
+            after switching back kube-proxy and other programs that use proreus",
             dependents.join(", ")
         ));
     }
