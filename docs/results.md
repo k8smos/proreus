@@ -126,6 +126,32 @@ Findings:
 
 Joining with a discovery file and brief `/readyz` failures were not tested on Flatcar.
 
+### Provisioning with the examples
+
+2026-12-27, commit `b7cdedf`.
+
+The [examples](how-to/provision.md) for cloud-init and Ignition, on local arm64 VMs: for each system 2 CP nodes and 1 worker, Kubernetes 1.38.0 and flannel. Proreus was the binary from CI, packed like a release and downloaded from a local server, because no release has `proreus takeover` yet. Only the values that the guide names were changed.
+
+| System | containerd |
+|---|---|
+| Debian 13, image 20261217-2695 | 2.4.3 |
+| Fedora 45, image 45-1.4, SELinux enforcing | 2.4.3 |
+| Flatcar 4757.2.6 | 2.3.5 |
+
+| Test | Systems | Result |
+|---|---|---|
+| First boot of the first CP node, then of a CP node and a worker at the same time | All | All nodes join and are taken over without manual steps |
+| All nodes rebooted | All | No node joins again. kubelet, and on CP nodes the scheduler and controller-manager, are connected to Proreus |
+| `enable kube-proxy`, then all nodes rebooted | Debian, Flatcar | kube-proxy is connected to Proreus on all nodes |
+| A new worker after `enable kube-proxy` | Debian | `Ready`, and kube-proxy is connected to Proreus |
+| Wrong checksum of Proreus | Debian, Flatcar | Debian stops before installing Proreus, Flatcar does not boot |
+| SELinux denials, also after the reboot | Fedora | None in the audit log |
+| Reboot while the packages are being installed | Fedora | cloud-init does not continue, and the node does not join. It has to be created again |
+
+On Fedora, the worker joined and was rebooted on its own. On Debian, one VM hung in its UEFI firmware during the reboot and was started again; Proreus was not running at that time.
+
+Not tested: x86_64, the download from GitHub, and Fedora with SELinux for containers (`enable_selinux` in containerd), which the examples do not turn on.
+
 ### In kind
 
 2026-12-21. The last column is the commit that recorded the result.

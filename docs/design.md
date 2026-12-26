@@ -312,13 +312,13 @@ Without seeds, `install` uses the original address in `kubelet.conf` (the cluste
 
 `install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. After joining, `proreus takeover` does the rest. It only needs a running Proreus and `/etc/proreus/config.toml`, and never changes the service or the permissions. A node that joined with a [discovery file](#optional-workers-join-with-a-discovery-file) needs it too, for the annotation. This covers:
 
-- **Ignition / cloud-init**: write the files and enable the service at boot. The service that joins the cluster must start after Proreus, and be skipped when `kubelet.conf` already exists.
+- **Ignition / cloud-init**: write the files and enable the service at boot. Join the cluster after Proreus has started, and only once: with Ignition, a service does this, which is skipped when `kubelet.conf` already exists; cloud-init runs its commands only at the first boot. See the [examples](how-to/provision.md).
 - **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and run `proreus takeover` in `postKubeadmCommands`.
 - **Images** (such as ParticleOS): include Proreus at build time.
 
 ### Supported operating systems
 
-There is no fixed list. The requirements are systemd, a place for the binary, and a writable `kubelet.conf`. The path of the binary can be changed: Flatcar, for example, has a read-only `/usr` and needs `/opt/bin`. Proreus was tested on [Debian](results.md#on-virtual-machines) and [Flatcar](results.md#on-flatcar).
+There is no fixed list. The requirements are systemd, a place for the binary, and a writable `kubelet.conf`. The path of the binary can be changed: Flatcar, for example, has a read-only `/usr` and needs `/opt/bin`. Proreus was tested on [Debian](results.md#on-virtual-machines), [Flatcar](results.md#on-flatcar) and [Fedora](results.md#provisioning-with-the-examples).
 
 Talos (which has KubePrism) and Bottlerocket are not supported.
 
