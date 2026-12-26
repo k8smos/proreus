@@ -2,11 +2,34 @@
 
 Upgrade the cluster with `kubeadm upgrade` as usual. Proreus can stay in place: kubelet, the scheduler and the controller-manager keep using it.
 
-Only kube-proxy needs another step, because `kubeadm upgrade` resets its address to the cluster endpoint. Until then it works without proreus. After all nodes are upgraded, run this on a control plane node, as root:
+Only [kube-proxy](switch-kube-proxy.md) needs attention, because `kubeadm upgrade` resets its switch to proreus. Until it is switched again, it works without proreus.
+
+## To Kubernetes 1.37 or later
+
+[Put the patch on every control plane node](switch-kube-proxy.md#keep-the-switch-during-upgrades) once. Then name its directory at **every** upgrade, on **every** control plane node, because kubeadm does not remember it:
+
+```bash
+# First control plane node
+kubeadm upgrade apply v1.38.0 --patches /etc/kubernetes/patches
+# Every other control plane node
+kubeadm upgrade node --patches /etc/kubernetes/patches
+```
+
+Only the control plane node that is upgraded last writes the configuration of kube-proxy, so this node alone decides whether the switch is kept.
+
+What counts is the version of kubeadm: the one that upgrades a cluster from 1.36 to 1.37 can already use the patch.
+
+## To Kubernetes 1.36, or after an upgrade without the patch
+
+kubeadm 1.36 ignores the patch. After all nodes are upgraded, run this on a control plane node, as root:
 
 ```bash
 proreus enable kube-proxy
 ```
+
+This is safe to repeat. If the switch was kept, it changes nothing.
+
+## Other components
 
 With Cilium instead of kube-proxy, nothing else is needed.
 

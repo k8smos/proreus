@@ -73,6 +73,7 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - Only the CA and the client certificate are used. **`server` is ignored**: after the takeover it points back at Proreus.
 - Certificate files must be loaded again when they change. `kube-rs` does not do this (according to the source code), so the client is rebuilt.
 - Both options need RBAC that allows list and watch on the `kubernetes` EndpointSlice in the `default` namespace only. kubelet does not have this permission by default. `proreus install` adds it for all nodes when it runs on a CP node, see [Installing and removing](#installing-and-removing).
+- While kube-proxy is switched, all nodes may also read the ConfigMap that Proreus creates for it, see [kube-proxy](#kube-proxy). It contains no secrets.
 - Issuing a dedicated certificate automatically is left for later: a worker would need a certificate signing request, its approval and its own renewal. As long as Proreus runs as root, it would also protect little, because root can read kubelet's certificate anyway, also in the [sandbox](#sandbox).
 - Until the credentials and RBAC are in place, forwarding goes on with the seeds or the saved list.
 
@@ -287,7 +288,7 @@ Proreus is a single binary. It is not copied: the service runs it from where it 
 
 If a step fails, everything that this run changed is restored: first all files, then the components are restarted. A step that fails does not stop the others, and all failures are reported together. If the service existed before, its previous service file is written back, and it is running and enabled only if it was before. If it was running, it is restarted and checked before the components are restarted.
 
-There is one exception: a service that did not run before is kept, and enabled, while a node client of this node still depends on it, because stopping it would cut off that node client. This is the case if its kubeconfig could not be restored, if an earlier run took it over, or if it is a kube-proxy or Cilium agent that uses Proreus. The service is also kept if this cannot be confirmed, for example because kube-proxy's configuration cannot be read, and the message says so.
+There is one exception: a service that did not run before is kept, and enabled, while a node client of this node still depends on it, because stopping it would cut off that node client. This is the case if its kubeconfig could not be restored, if an earlier run took it over, or if it is a kube-proxy or Cilium agent that uses Proreus. The service is also kept if this cannot be confirmed, for example because the ConfigMap that switches kube-proxy cannot be read, and the message says so.
 
 A service that is kept goes on running, with the service file of this run. The previous file is not put back, because that service did not run and may not work. The configuration and the records of the original addresses are kept too. Once the cause is gone, `proreus install` finishes the work. So does `proreus uninstall`, but it refuses while kube-proxy or another program still uses Proreus.
 
@@ -297,7 +298,7 @@ Install on a CP node first, so that the permissions exist for all nodes, and do 
 
 `proreus uninstall`:
 
-1. Stops without changing anything while kube-proxy is configured to use Proreus, or another program such as the Cilium agent is connected to it.
+1. Stops without changing anything while kube-proxy is [switched](#kube-proxy) to Proreus, or another program such as the Cilium agent is connected to it.
 2. Decides which address to restore for each component: the recorded one, or without a record (for example after joining with a discovery file) the address in `cluster-info`.
 3. Checks that every component can use that address with its own credentials. If not, it stops without changing anything.
 4. Restores only `server` and `tls-server-name`, and restarts the components in the same way as `install`.
@@ -347,15 +348,37 @@ kube-proxy and Cilium share one configuration across the cluster, so they can on
 
 ### kube-proxy
 
+kubeadm has no setting for the address of kube-proxy, and writes its own `kube-proxy` ConfigMap again at every upgrade. So Proreus does not change that ConfigMap, see [ADR-0006](./adr/0006-own-configmap-for-kube-proxy.md). It creates these objects in the namespace `kube-system`:
+
+- The ConfigMap `proreus-kube-proxy`: a copy of kubeadm's kubeconfig for kube-proxy, with the local endpoint and `tls-server-name: kubernetes`.
+- A Role and a RoleBinding with the same name ([deploy/kube-proxy-rbac.yaml](../deploy/kube-proxy-rbac.yaml)), so that all nodes may read this one ConfigMap.
+
+A [patch](../deploy/kubeadm-patches/kubeproxydaemonset+strategic.json) makes the DaemonSet take the kubeconfig from there, and everything else from kubeadm's ConfigMap as before.
+
 `proreus enable kube-proxy`, run once on a CP node:
 
 1. Checks that every node has the annotation `proreus/listen` with the same address, and that no node has stopped responding.
-2. Changes `server` and `tls-server-name` in the `kube-proxy` ConfigMap, and keeps the original in an annotation.
-3. Restarts the DaemonSet node by node, then checks that kube-proxy on this node is connected to Proreus. If not, everything is restored.
+2. Removes the annotation `proreus/switched` from the ConfigMap, if it exists from an earlier run.
+3. Creates or updates the objects, then patches the DaemonSet, which restarts kube-proxy node by node.
+4. Checks that kube-proxy on this node is connected to Proreus. If not, everything is undone.
+5. Sets the annotation `proreus/switched`.
 
-`proreus disable kube-proxy` restores the original address in the same way. Both can be run again after an interruption.
+If the switch is already complete, it only does the checks, and kube-proxy does not restart.
 
-kubeadm has no setting for this address. It always writes `controlPlaneEndpoint` into the ConfigMap, also during `kubeadm upgrade`, so run `enable` again [after every upgrade](results.md#on-virtual-machines). Its patches for kube-proxy (from 1.37) only change the DaemonSet.
+`proreus disable kube-proxy`:
+
+1. Checks that the original address, which is still in kubeadm's ConfigMap, works. If not, it stops without changing anything.
+2. Removes the annotation.
+3. Restores the DaemonSet, and waits until kube-proxy has restarted on all nodes.
+4. Deletes the objects, the ConfigMap last. Pods that still use it could not start without it, and as long as it exists, the command knows that it has work left.
+
+Both can be run again after an interruption.
+
+The annotation means that the switch was completed. If the DaemonSet does not use the ConfigMap then, something has reset it. Without the annotation, `enable` or `disable` is still running, or was interrupted. During a rollout, the nodes that it has not reached yet look the same as after a reset, so nothing else tells the two apart.
+
+`kubeadm upgrade` writes the DaemonSet again, on the CP node that is upgraded last. From Kubernetes 1.37 on, it can apply the same patch with `--patches`, which keeps the switch. kubeadm does not remember the directory, so the patch must be on every CP node and used at every upgrade. Otherwise kube-proxy is reset, and `enable` has to be run again.
+
+`uninstall` and `restore` refuse as long as the ConfigMap exists, also after a reset: the next upgrade with the patch would switch kube-proxy again.
 
 ### Cilium
 

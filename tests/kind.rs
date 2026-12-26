@@ -24,6 +24,7 @@ apiVersion: kind.x-k8s.io/v1alpha4
 nodes: [{role: control-plane}, {role: worker}]
 ";
 
+const LOCAL_ENDPOINT: &str = "127.0.0.1:6543";
 const KUBELET_CONF: &str = "cat /etc/kubernetes/kubelet.conf";
 const KUBE_PROXY_CONFIG: &str = "kubectl get configmap kube-proxy --namespace kube-system \
     --output jsonpath='{.data}'";
@@ -31,6 +32,16 @@ const KUBE_PROXY_CONFIG: &str = "kubectl get configmap kube-proxy --namespace ku
 /// It does not have the service's limit on sockets.
 const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property MainPID --value proreus) \
     setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
+const KUBE_PROXY_TEMPLATE: &str = "kubectl get daemonset kube-proxy --namespace kube-system \
+    --output jsonpath='{.spec.template}'";
+const KUBE_PROXY_GENERATION: &str = "kubectl get daemonset kube-proxy --namespace kube-system \
+    --output jsonpath='{.metadata.generation}'";
+const CREATED_BY_ENABLE: &str = "kubectl get configmap,role,rolebinding --namespace kube-system \
+    --output name | grep proreus";
+const SWITCHED_MARK: &str = "kubectl get configmap proreus-kube-proxy --namespace kube-system \
+    --output jsonpath='{.metadata.annotations.proreus/switched}'";
+/// What `kubeadm upgrade` does to kube-proxy on the last CP node.
+const UPGRADE_KUBE_PROXY: &str = "kubeadm upgrade node phase addon kube-proxy";
 const SERVICE: &str = "cat /etc/systemd/system/proreus.service";
 /// Where the original addresses are recorded.
 const RECORDS: &str = "/etc/proreus/original";
@@ -405,15 +416,153 @@ impl Cluster {
         assert_eq!(self.run(node, KUBELET_CONF), kubelet_conf);
     }
 
-    /// Nobody can tell whether kube-proxy depends on the service, so it is kept.
-    fn check_unclear_dependents(&self, node: &str) {
+    /// Runs the part of `kubeadm upgrade` that writes the DaemonSet of kube-proxy.
+    fn upgrade_kube_proxy(&self, options: &str) {
         self.run(
             CONTROL_PLANE,
             &format!(
-                "printf '{{\"data\":%s}}' \"$({KUBE_PROXY_CONFIG})\" > /root/kube-proxy.json
-                kubectl patch configmap kube-proxy --namespace kube-system --type merge \
-                    --patch '{{\"data\":{{\"kubeconfig.conf\":\"clusters: []\"}}}}'"
+                "{UPGRADE_KUBE_PROXY} {options} && kubectl rollout status daemonset kube-proxy \
+                    --namespace kube-system --timeout 2m"
             ),
+        );
+    }
+
+    fn wait_for_kube_proxy_at(&self, address: &str) {
+        for node in NODES {
+            self.wait_for_connections(node, "kube-proxy", address);
+        }
+    }
+
+    fn check_refused_while_switched(&self) {
+        for node in NODES {
+            for command in ["proreus uninstall", "proreus restore"] {
+                let error = self.refused(node, command);
+                assert!(error.contains("disable kube-proxy"), "{error}");
+                assert!(self.run(node, KUBELET_CONF).contains(LOCAL_ENDPOINT));
+            }
+        }
+    }
+
+    /// Switches kube-proxy, resets it as an upgrade does, and switches it back.
+    fn check_kube_proxy(&self) {
+        const PATCH: &str = "kubeproxydaemonset+strategic.json";
+        const WITH_PATCH: &str = "--patches /root/patches";
+        let run = |script: &str| self.run(CONTROL_PLANE, script);
+        let config = run(KUBE_PROXY_CONFIG);
+        let template = run(KUBE_PROXY_TEMPLATE);
+        let resolve = format!("getent ahostsv4 {CONTROL_PLANE} | head -1 | cut -d ' ' -f 1");
+        let original = format!("{}:6443", self.run(WORKER, &resolve).trim());
+        let check_original = || {
+            self.wait_for_kube_proxy_at(&original);
+            assert_eq!(run(KUBE_PROXY_CONFIG), config);
+            assert_eq!(run(KUBE_PROXY_TEMPLATE), template);
+            self.refused(CONTROL_PLANE, CREATED_BY_ENABLE);
+        };
+        let check_switched = || {
+            self.wait_for_kube_proxy_at(LOCAL_ENDPOINT);
+            assert_eq!(run(KUBE_PROXY_CONFIG), config);
+            assert_eq!(run(SWITCHED_MARK), "true");
+            self.check_refused_while_switched();
+        };
+        let patch = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/kubeadm-patches/");
+        run("mkdir /root/patches");
+        self.copy(
+            &format!("{patch}{PATCH}"),
+            CONTROL_PLANE,
+            &format!("/root/patches/{PATCH}"),
+        );
+        check_original();
+
+        run("proreus enable kube-proxy");
+        check_switched();
+        self.check_kube_proxy_permissions();
+
+        // An upgrade with the patch keeps the switch, and nothing is left to do.
+        self.upgrade_kube_proxy(WITH_PATCH);
+        check_switched();
+        let generation = run(KUBE_PROXY_GENERATION);
+        run("proreus enable kube-proxy");
+        assert_eq!(run(KUBE_PROXY_GENERATION), generation);
+
+        // One without it resets the switch, but the mark stays.
+        self.upgrade_kube_proxy("");
+        self.wait_for_kube_proxy_at(&original);
+        assert_eq!(run(SWITCHED_MARK), "true");
+        self.check_refused_while_switched();
+        run("proreus enable kube-proxy");
+        check_switched();
+
+        // An interrupted `disable` continues.
+        run(&format!(
+            "proreus disable kube-proxy & while test \"$({SWITCHED_MARK})\"; do sleep 0.1; done
+            kill $!"
+        ));
+        self.check_refused_while_switched();
+        let output = run("proreus disable kube-proxy");
+        assert!(output.contains("kubeadm patch"), "{output}");
+        check_original();
+        let output = run("proreus disable kube-proxy");
+        assert!(output.contains("does not use proreus"), "{output}");
+
+        self.check_failed_switch(&original);
+        check_original();
+
+        // In a cluster created with the patch, kube-proxy waits for the ConfigMap.
+        run(&format!("{UPGRADE_KUBE_PROXY} {WITH_PATCH}"));
+        run("proreus enable kube-proxy");
+        check_switched();
+        run("proreus disable kube-proxy");
+        check_original();
+    }
+
+    /// Nodes may only read this ConfigMap, even if no Pod on them uses it.
+    fn check_kube_proxy_permissions(&self) {
+        let can = |verb: &str, name: &str| {
+            let script = format!(
+                "kubectl auth can-i {verb} configmaps/{name} --namespace kube-system \
+                    --as system:node:other --as-group system:nodes"
+            );
+            let output = self.try_run(CONTROL_PLANE, &script);
+            // A reason can follow.
+            let answer = str::from_utf8(&output.stdout).unwrap();
+            assert!(
+                ["yes", "no"].iter().any(|word| answer.starts_with(word)),
+                "{output:?}"
+            );
+            answer.starts_with("yes")
+        };
+        assert!(can("get", "proreus-kube-proxy"));
+        for verb in ["list", "watch", "update", "patch", "delete"] {
+            assert!(!can(verb, "proreus-kube-proxy"), "{verb}");
+        }
+        assert!(!can("get", "kube-proxy"));
+    }
+
+    /// Makes kube-proxy bypass proreus although it was switched.
+    fn check_failed_switch(&self, original: &str) {
+        let error = self.refused(
+            CONTROL_PLANE,
+            &format!(
+                "(until kubectl get configmap proreus-kube-proxy --namespace kube-system; do :; done
+                kubectl get configmap proreus-kube-proxy --namespace kube-system --output yaml \
+                    | sed 's|https://{LOCAL_ENDPOINT}|https://{original}|' \
+                    | kubectl replace --filename -) > /dev/null 2>&1 &
+                proreus enable kube-proxy"
+            ),
+        );
+        assert!(error.contains("not connected to proreus"), "{error}");
+        assert!(error.contains("was restored"), "{error}");
+    }
+
+    /// Nobody can tell whether kube-proxy depends on the service, so it is kept.
+    fn check_unclear_dependents(&self, node: &str) {
+        let rbac = concat!(env!("CARGO_MANIFEST_DIR"), "/deploy/kube-proxy-rbac.yaml");
+        self.copy(rbac, CONTROL_PLANE, "/root/kube-proxy-rbac.yaml");
+        self.run(
+            CONTROL_PLANE,
+            "kubectl apply --filename /root/kube-proxy-rbac.yaml
+            kubectl create configmap proreus-kube-proxy --namespace kube-system \
+                --from-literal 'kubeconfig.conf=clusters: []'",
         );
         let error = self.check_kept_service(node, "kubelet.conf");
         assert!(
@@ -423,8 +572,7 @@ impl Cluster {
         assert!(!error.contains("because it is still needed by"), "{error}");
         self.run(
             CONTROL_PLANE,
-            "kubectl patch configmap kube-proxy --namespace kube-system --type merge \
-                --patch-file /root/kube-proxy.json",
+            "kubectl delete configmap,role,rolebinding proreus-kube-proxy --namespace kube-system",
         );
         self.run(node, "proreus uninstall");
     }
@@ -635,10 +783,8 @@ impl Drop for Cluster {
 #[test]
 #[ignore = "needs kind"]
 fn installs_switches_and_uninstalls() {
-    const PROREUS: &str = "127.0.0.1:6543";
     let cluster = Cluster::create();
     let kubelet_confs = NODES.map(|node| cluster.run(node, KUBELET_CONF));
-    let kube_proxy_config = cluster.run(CONTROL_PLANE, KUBE_PROXY_CONFIG);
 
     for node in NODES {
         cluster.copy_binary(node);
@@ -650,10 +796,10 @@ fn installs_switches_and_uninstalls() {
     assert!(error.contains(WORKER), "{error}");
     cluster.run(WORKER, "proreus install");
     for node in NODES {
-        cluster.wait_for_connections(node, "kubelet", PROREUS);
+        cluster.wait_for_connections(node, "kubelet", LOCAL_ENDPOINT);
     }
     for program in ["kube-scheduler", "kube-controller"] {
-        cluster.wait_for_connections(CONTROL_PLANE, program, PROREUS);
+        cluster.wait_for_connections(CONTROL_PLANE, program, LOCAL_ENDPOINT);
     }
 
     for node in NODES {
@@ -669,21 +815,7 @@ fn installs_switches_and_uninstalls() {
     cluster.check_recovery_from_crashes(WORKER);
     cluster.wait_for(CONTROL_PLANE, READY_NODES, "2");
 
-    cluster.run(CONTROL_PLANE, "proreus enable kube-proxy");
-    for node in NODES {
-        cluster.wait_for_connections(node, "kube-proxy", PROREUS);
-        for command in ["proreus uninstall", "proreus restore"] {
-            let error = cluster.refused(node, command);
-            assert!(error.contains("disable kube-proxy"), "{error}");
-            assert!(cluster.run(node, KUBELET_CONF).contains(PROREUS));
-        }
-    }
-
-    cluster.run(CONTROL_PLANE, "proreus disable kube-proxy");
-    assert_eq!(
-        cluster.run(CONTROL_PLANE, KUBE_PROXY_CONFIG),
-        kube_proxy_config
-    );
+    cluster.check_kube_proxy();
     for (node, kubelet_conf) in NODES.into_iter().zip(kubelet_confs) {
         cluster.run(node, "proreus uninstall");
         assert_eq!(cluster.run(node, KUBELET_CONF), kubelet_conf);
