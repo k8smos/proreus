@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use proreus::config::Config;
+use proreus::forwarding::FixedValues;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
@@ -64,10 +65,11 @@ saved_list = '{}'
             node.path("backends").display(),
         );
         let config = Config::parse(&config).unwrap();
+        let fixed = FixedValues::default();
         let directory = node.directory.path().to_owned();
-        tokio::spawn(
-            async move { proreus::run(listener, config, &directory, CHECK_INTERVAL).await },
-        );
+        tokio::spawn(async move {
+            proreus::run(listener, config, fixed, &directory, CHECK_INTERVAL).await
+        });
         node
     }
 

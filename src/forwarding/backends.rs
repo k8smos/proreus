@@ -30,6 +30,17 @@ pub struct Policy {
     pub removed_grace: Duration,
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            success_threshold: 2,
+            not_ready_grace: Duration::from_secs(15),
+            removed_grace: Duration::from_secs(30),
+        }
+    }
+}
+
 /// The backends and their state.
 pub struct Backends {
     policy: Policy,

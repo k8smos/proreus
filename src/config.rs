@@ -28,27 +28,12 @@ pub struct Config {
     pub log_format: LogFormat,
     #[serde(default)]
     pub health: Health,
-    #[serde(default)]
-    pub connection: Connection,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Health {
     pub interval_ms: u64,
-    pub all_unhealthy_interval_ms: u64,
-    pub timeout_ms: u64,
-    pub failure_threshold: u32,
-    pub success_threshold: u32,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Connection {
-    pub dial_timeout_ms: u64,
-    pub tcp_user_timeout_ms: u64,
-    pub not_ready_grace_ms: u64,
-    pub removed_grace_ms: u64,
 }
 
 fn default_listen() -> SocketAddr {
@@ -69,42 +54,13 @@ fn default_log_level() -> String {
 
 impl Default for Health {
     fn default() -> Self {
-        Self {
-            interval_ms: 5_000,
-            all_unhealthy_interval_ms: 1_000,
-            timeout_ms: 3_000,
-            failure_threshold: 3,
-            success_threshold: 2,
-        }
+        Self { interval_ms: 5_000 }
     }
 }
 
-impl Default for Connection {
-    fn default() -> Self {
-        Self {
-            dial_timeout_ms: 2_000,
-            tcp_user_timeout_ms: 30_000,
-            not_ready_grace_ms: 15_000,
-            removed_grace_ms: 30_000,
-        }
-    }
-}
-
-impl Connection {
-    pub fn dial_timeout(&self) -> Duration {
-        Duration::from_millis(self.dial_timeout_ms)
-    }
-
-    pub fn tcp_user_timeout(&self) -> Duration {
-        Duration::from_millis(self.tcp_user_timeout_ms)
-    }
-
-    pub fn not_ready_grace(&self) -> Duration {
-        Duration::from_millis(self.not_ready_grace_ms)
-    }
-
-    pub fn removed_grace(&self) -> Duration {
-        Duration::from_millis(self.removed_grace_ms)
+impl Health {
+    pub fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms)
     }
 }
 
@@ -126,18 +82,9 @@ impl Config {
             config.metrics_listen != Some(config.listen),
             "`metrics_listen` must differ from `listen`"
         );
-        let h = &config.health;
         ensure!(
-            h.interval_ms > 0 && h.all_unhealthy_interval_ms > 0 && h.timeout_ms > 0,
-            "health check durations must be positive"
-        );
-        ensure!(
-            h.failure_threshold > 0 && h.success_threshold > 0,
-            "health check thresholds must be positive"
-        );
-        ensure!(
-            config.connection.dial_timeout_ms > 0,
-            "`dial_timeout_ms` must be positive"
+            config.health.interval_ms > 0,
+            "`interval_ms` must be positive"
         );
         Ok(config)
     }
@@ -161,9 +108,27 @@ mod tests {
             "seeds = ['a']\nlisten = '0.0.0.0:6543'",
             "seeds = ['a']\ntypo = 1",
             "seeds = ['a']\nmetrics_listen = '127.0.0.1:6543'",
-            "seeds = ['a']\n[health]\nfailure_threshold = 0",
+            "seeds = ['a']\n[health]\ninterval_ms = 0",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn names_an_unknown_setting() {
+        for (text, name) in [
+            (
+                "[health]\nall_unhealthy_interval_ms = 1000",
+                "all_unhealthy_interval_ms",
+            ),
+            ("[health]\ntimeout_ms = 3000", "timeout_ms"),
+            ("[health]\nfailure_threshold = 3", "failure_threshold"),
+            ("[health]\nsuccess_threshold = 2", "success_threshold"),
+            ("[connection]\ndial_timeout_ms = 2000", "connection"),
+        ] {
+            let error = Config::parse(&format!("seeds = ['a']\n{text}")).expect_err(text);
+            let expected = format!("unknown field `{name}`");
+            assert!(error.to_string().contains(&expected), "{text}: {error}");
         }
     }
 }
