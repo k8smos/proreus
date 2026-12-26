@@ -25,7 +25,7 @@ For a change to installing, removing or switching components, also run the test 
 cargo test --test kind -- --ignored
 ```
 
-For a change to forwarding, also break CP nodes of a cluster with 3 CP nodes and 2 workers. This takes about 20 minutes and 4 GB of memory:
+For a change to forwarding, also break CP nodes of a cluster with 3 CP nodes and 2 workers. This takes about 15 minutes and 4 GB of memory:
 
 ```bash
 cargo test --test kind_failures -- --ignored --nocapture

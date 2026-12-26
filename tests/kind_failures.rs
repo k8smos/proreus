@@ -1,7 +1,7 @@
 //! Breaks CP nodes of a real cluster, and checks that node clients keep
 //! working through proreus.
 //!
-//! Takes about 20 minutes and 4 GB of memory, so it runs every day instead of on
+//! Takes about 15 minutes and 4 GB of memory, so it runs every day instead of on
 //! pull requests, and on request: `cargo test --test kind_failures -- --ignored
 //! --nocapture`. `tests/kind.rs` explains how to use Podman, or a system other than
 //! Linux.
@@ -484,6 +484,15 @@ impl Cluster {
         assert_eq!(WORKERS.map(|node| self.run(node, KUBELET)), kubelets);
     }
 
+    /// Runs a step in a thread, so that a panic does not end the whole test.
+    fn passes(&self, step: impl Fn(&Self) + Send) -> bool {
+        let result = thread::scope(|scope| scope.spawn(|| step(self)).join());
+        if result.is_err() {
+            self.print_state();
+        }
+        result.is_ok()
+    }
+
     /// Repairs what a failed test left behind, so that it does not affect the next one.
     /// It cannot add a CP node again, so that test comes last.
     fn undo(&self) {
@@ -509,11 +518,14 @@ impl Cluster {
             println!("{}", String::from_utf8_lossy(&output.stdout));
             println!("{}", String::from_utf8_lossy(&output.stderr));
         };
-        print(OBSERVER, &format!("{KUBECTL} get nodes"));
-        print(
-            OBSERVER,
-            &format!("{KUBECTL} get pods --namespace kube-system --output wide"),
-        );
+        for command in [
+            "get nodes",
+            "get pods --namespace kube-system --output wide",
+            "get events --namespace kube-system --sort-by .lastTimestamp",
+            "logs --namespace kube-system --selector k8s-app=kube-proxy --prefix",
+        ] {
+            print(OBSERVER, &format!("{KUBECTL} {command}"));
+        }
         for node in nodes() {
             print(node, "ss -Htnp state established | grep -E ':(6443|6543) '");
             print(
@@ -577,7 +589,7 @@ fn poll(limit: Duration, condition: impl Fn() -> Result<(), String>) -> Result<(
 }
 
 #[test]
-#[ignore = "needs kind, and takes about 20 minutes"]
+#[ignore = "needs kind, and takes about 15 minutes"]
 fn node_clients_survive_failures() {
     type Failure = (&'static str, fn(&Cluster));
     const FAILURES: [Failure; 5] = [
@@ -588,24 +600,19 @@ fn node_clients_survive_failures() {
         ("CP node removed and added", Cluster::check_replaced_cp_node),
     ];
     let cluster = Cluster::create();
-    cluster.install();
+    assert!(cluster.passes(Cluster::install), "cannot install proreus");
 
     let results = FAILURES.map(|(name, test)| {
         println!("=== {name}");
         let start = Instant::now();
-        // A thread, so that a panic does not end the other tests.
-        let result = thread::scope(|scope| {
-            let test = scope.spawn(|| {
-                cluster.settle();
-                test(&cluster);
-            });
-            test.join()
+        let passed = cluster.passes(|cluster| {
+            cluster.settle();
+            test(cluster);
         });
-        if result.is_err() {
-            cluster.print_state();
+        if !passed {
             cluster.undo();
         }
-        (name, result.is_ok(), start.elapsed().as_secs())
+        (name, passed, start.elapsed().as_secs())
     });
     for (name, passed, seconds) in results {
         let result = if passed { "passed" } else { "FAILED" };
