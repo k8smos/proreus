@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
@@ -58,6 +58,8 @@ fn dead_backend() -> SocketAddr {
 impl Proxy {
     /// Runs `script`, which must start `$PROREUS $CONFIG` in place of the shell.
     fn start(directory: &Path, script: &str) -> Self {
+        use std::io::BufRead;
+
         let config = directory.join("config.toml");
         let text = format!(
             "listen = \"127.0.0.1:0\"

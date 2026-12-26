@@ -33,6 +33,8 @@ const IN_SANDBOX: &str = "nsenter --mount --target $(systemctl show --property M
     setpriv --bounding-set=-all --inh-caps=-all --no-new-privs";
 /// Prints `ok` if the proxy forwards to an API server.
 const USE_API: &str = "curl --silent --max-time 2 --insecure https://127.0.0.1:6543/readyz";
+const WATCHDOG_TIMEOUTS: &str = "journalctl --sync; \
+    journalctl --unit proreus | grep --count 'Watchdog timeout'";
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
 /// Makes a kubeconfig impossible to replace: nothing can be renamed over a mount.
@@ -271,18 +273,22 @@ impl Cluster {
         self.wait_for(node, USE_API, "ok");
     }
 
+    /// Without reports, the process would not live this long.
+    fn check_watchdog_reports(&self, node: &str) {
+        let outlived_limit = "test $(ps -o etimes= \
+            -p $(systemctl show --property MainPID --value proreus)) -gt 35 && echo yes";
+        self.wait_for(node, outlived_limit, "yes");
+        self.wait_for(node, WATCHDOG_TIMEOUTS, "0");
+    }
+
     fn check_recovery_from_hang(&self, node: &str) {
-        let timeouts = "journalctl --sync; \
-            journalctl --unit proreus | grep --count 'Watchdog timeout'";
-        // The reports have arrived until now.
-        self.wait_for(node, timeouts, "0");
         self.run(
             node,
             "kill -STOP $(systemctl show --property MainPID --value proreus)",
         );
         self.refused(node, USE_API);
         self.wait_for(node, USE_API, "ok");
-        self.wait_for(node, timeouts, "1");
+        self.wait_for(node, WATCHDOG_TIMEOUTS, "1");
     }
 
     /// Settings that the sandbox does not allow are refused before any change.
@@ -435,6 +441,9 @@ fn installs_switches_and_uninstalls() {
         cluster.check_sandbox(node);
         cluster.check_certificate_rotation(node);
         cluster.check_proxy_in_sandbox(node);
+    }
+    for node in NODES {
+        cluster.check_watchdog_reports(node);
     }
     cluster.check_recovery_from_hang(WORKER);
     cluster.check_recovery_from_crashes(WORKER);
