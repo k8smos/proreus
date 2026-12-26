@@ -289,18 +289,67 @@ impl Cluster {
 
         // Now kubelet depends on it from an earlier run.
         self.run(node, "systemctl disable --now proreus");
-        self.run(node, &pin("scheduler.conf"));
-        let error = self.refused(node, "proreus install");
-        self.run(node, "umount /etc/kubernetes/scheduler.conf");
-        assert!(error.contains("the service was kept"), "{error}");
-        self.run(
-            node,
-            "systemctl is-active proreus && systemctl is-enabled proreus",
-        );
+        let error = self.check_kept_service(node, "scheduler.conf");
+        assert!(error.contains("still needed by kubelet"), "{error}");
 
         // The record of the original address is still there.
         self.run(node, "proreus uninstall");
         assert_eq!(self.run(node, KUBELET_CONF), kubelet_conf);
+    }
+
+    /// Nobody can tell whether kube-proxy depends on the service, so it is kept.
+    fn check_unclear_dependents(&self, node: &str) {
+        self.run(
+            CONTROL_PLANE,
+            &format!(
+                "printf '{{\"data\":%s}}' \"$({KUBE_PROXY_CONFIG})\" > /root/kube-proxy.json
+                kubectl patch configmap kube-proxy --namespace kube-system --type merge \
+                    --patch '{{\"data\":{{\"kubeconfig.conf\":\"clusters: []\"}}}}'"
+            ),
+        );
+        let error = self.check_kept_service(node, "kubelet.conf");
+        assert!(
+            error.contains("cannot be confirmed whether it is still needed by kube-proxy"),
+            "{error}"
+        );
+        assert!(!error.contains("because it is still needed by"), "{error}");
+        self.run(
+            CONTROL_PLANE,
+            "kubectl patch configmap kube-proxy --namespace kube-system --type merge \
+                --patch-file /root/kube-proxy.json",
+        );
+        self.run(node, "proreus uninstall");
+    }
+
+    /// Fails to update a service that does not run, but that has to be kept. The new
+    /// service goes on as it is, because the old one may not work. Returns the error.
+    fn check_kept_service(&self, node: &str, pinned: &str) -> String {
+        const PREVIOUS: &str = "# The previous file";
+        let starts = || {
+            let log = "journalctl --sync && journalctl --unit proreus --output cat";
+            let log = self.run(node, log);
+            let started = |line: &&str| line.starts_with("Started proreus.service");
+            log.lines().filter(started).count()
+        };
+        self.run(
+            node,
+            &format!(
+                "echo '{PREVIOUS}' >> /etc/systemd/system/proreus.service
+                systemctl daemon-reload"
+            ),
+        );
+        let starts_before = starts();
+        self.run(node, &pin(pinned));
+        let error = self.refused(node, "proreus install");
+        self.run(node, &format!("umount /etc/kubernetes/{pinned}"));
+        assert!(error.contains("the service was kept"), "{error}");
+        assert!(!self.run(node, SERVICE).contains(PREVIOUS));
+        assert_eq!(starts(), starts_before + 1, "it was restarted");
+        self.run(
+            node,
+            "systemctl is-active proreus && systemctl is-enabled proreus",
+        );
+        error
     }
 
     /// Deploys proreus without `install`: only the files, the service and the permissions.
@@ -375,6 +424,18 @@ impl Cluster {
             kill $!",
         );
         assert_eq!(mark(), "");
+        if node == CONTROL_PLANE {
+            // It also waits for a node client that has not started yet.
+            self.run(
+                node,
+                "mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/
+                while grep --quiet --no-messages --line-regexp kube-scheduler /proc/[0-9]*/comm
+                do sleep 0.1; done
+                (sleep 5; mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/) &
+                proreus takeover",
+            );
+            self.wait_for_connections(node, "kube-scheduler", "127.0.0.1:6543");
+        }
         for _ in 0..2 {
             self.run(node, "proreus takeover");
             assert_eq!(mark(), "127.0.0.1:6543");
@@ -517,6 +578,7 @@ fn installs_switches_and_uninstalls() {
     cluster.check_refused_settings(WORKER);
     cluster.check_failed_update(WORKER);
     cluster.check_failed_update_of_stopped_service(WORKER);
+    cluster.check_unclear_dependents(WORKER);
     cluster.check_failed_restore(CONTROL_PLANE);
     cluster.deploy_files();
     for node in NODES {
