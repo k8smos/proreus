@@ -143,6 +143,13 @@ Joining with a discovery file and brief `/readyz` failures were not tested on Fl
 | Cilium, certificates without `127.0.0.1` | The agents cannot connect. About 30 seconds after the certificate was reissued with `127.0.0.1`, all nodes are `Ready` | `091f063` |
 | A worker joins with a discovery file, then `uninstall`, with and without `install` before | kubelet uses the address from `cluster-info` again | `091f063` |
 | One API server cannot reach etcd for 10, 15 and 19 seconds | Connections survived 10 and 15 seconds. Before `ce62501`, they were cut in all three runs of 19 seconds: `/readyz` sometimes took 4 seconds, longer than the timeout, which counted as "no response". With `ce62501`, it counts as "not ready", and they survived 19 seconds in three runs. A fourth run does not count, because both API servers stopped responding | `ce62501` |
+
+2026-12-27, Kubernetes 1.37.0, 1 CP node and 1 worker. Proreus on the worker was stopped for 25 seconds and started again, which interrupts kubelet's watches. `enable kube-proxy` ran right after that, 4 times with each version:
+
+| Version | Result |
+|---|---|
+| `b7cdedf`, which changes kubeadm's ConfigMap | In 3 of 4 runs, the new kube-proxy Pod on the worker started with the old ConfigMap, and still used the original address after 60 seconds. `enable` did not notice, because it only checks its own node |
+| With a ConfigMap of its own ([ADR-0006](adr/0006-own-configmap-for-kube-proxy.md)) | In all 4 runs, kube-proxy connected through Proreus at once |
 | API server process frozen | Counts as "no response". Its connections were cut after 21 seconds | `ce62501` |
 
 ## Tests of the architecture with local-apiserver-lb
