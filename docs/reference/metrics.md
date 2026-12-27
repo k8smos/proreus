@@ -17,4 +17,6 @@ There is no TLS and no login. With an address that other machines can reach, lim
 
 `node_client` is `kubelet`, `kube-scheduler` or `kube-controller-manager`. A component without a kubeconfig on this node has no value. When the value is 0, the log contains a warning with the reason. To repair it, run `proreus install` again, or `proreus takeover` if you deployed proreus without `install`.
 
-On control plane nodes, `node_client` can also be `kube-proxy`, once it has been [switched](../how-to/switch-kube-proxy.md). The value is 0 if something has reset it, usually `kubeadm upgrade`. This takes two checks to notice. To repair it, run `proreus enable kube-proxy`. If you switch kube-proxy back with `disable`, the last value stays until proreus restarts: run `systemctl restart proreus` on every control plane node to remove it.
+On control plane nodes, `node_client` can also be `kube-proxy`, once it has been [switched](../how-to/switch-kube-proxy.md). The value is 0 if something has reset it, usually `kubeadm upgrade`. This takes two checks to notice. To repair it, run `proreus enable kube-proxy`.
+
+The value for `kube-proxy` disappears within about 10 minutes after you switch it back with `disable`. The same happens after a reset if somebody has deleted the Role or the RoleBinding `proreus-kube-proxy` in `kube-system`: proreus can then no longer notice the reset. `proreus enable kube-proxy` creates them again, and repairs the reset.

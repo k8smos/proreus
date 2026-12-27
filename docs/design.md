@@ -395,8 +395,9 @@ After a reset, kube-proxy still works, but bypasses Proreus. So that somebody no
 
 - A reset is only reported when two checks in a row see it, so that a rolling restart causes no warning. The warning therefore usually comes 5 to 10 minutes after the reset.
 - Each CP node logs one warning, which names the command to repeat, and one info message when kube-proxy uses Proreus again. The [metric](#observability) changes at the same time.
-- Any other answer, also 403, and a missing Pod mean that the state is unknown. An API server that just started can answer 403 for a moment, and between two Pods there is none. Then nothing changes: the previous state is kept, and a reset that was seen once still counts as the first of two. The reason is only logged at the level `debug`.
-- `disable` deletes the Role as well, so kubelet usually gets 403 afterwards, not 404. The metric then keeps its last value until Proreus restarts. There is no new warning.
+- Any other error, and a missing Pod, mean that this check cannot tell. Then the previous state is kept, and a reset that was seen once still counts as the first of two. The reason is only logged at the level `debug`.
+- A single 403 for the ConfigMap is treated the same way, because an API server that just started can answer 403 for a moment. After two checks in a row with 403, nobody can tell whether kube-proxy is switched: the metric disappears, and a reset that was seen once is forgotten. If there was a state before, one info message says so. It is not a warning, because this is also what normally follows `disable`, which deletes the Role together with the ConfigMap.
+- Without the Role or the RoleBinding, a reset cannot be noticed: kubelet may then only read the ConfigMap while a Pod on its node uses it, so it gets 403 exactly after a reset. `enable` creates both again.
 
 #### When `uninstall` and `restore` refuse
 
@@ -426,7 +427,7 @@ Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`,
 | `proreus_backend_connect_failures_total{backend}` | Failed attempts to connect to it |
 | `proreus_rejected_connections_total` | Connections closed because no backend was reachable |
 | `proreus_backend_list_received_timestamp_seconds` | When the cluster last sent the backend list, 0 if it has not since the start. It only sends the list when it changes or when the watch starts again |
-| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist. For `kube-proxy`, only on CP nodes: 0 after a [reset](#noticing-a-reset), and missing if it was never switched |
+| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist. For `kube-proxy`, only on CP nodes: 0 after a [reset](#noticing-a-reset), and missing if it is not switched or [cannot be read](#noticing-a-reset) |
 
 - The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
 - Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.

@@ -113,7 +113,7 @@ impl fmt::Display for Dependents {
 pub enum TakeoverState {
     InPlace,
     Bypassed,
-    /// The kubeconfig cannot be read.
+    /// The kubeconfig, or the ConfigMap of the switch, cannot be read.
     Unknown,
 }
 
@@ -139,6 +139,8 @@ pub enum SeenSwitch {
     NotComplete,
     InPlace,
     Reset,
+    /// The ConfigMap may not be read, usually because `disable` has deleted the Role.
+    Forbidden,
 }
 
 /// What the checks have seen of the switch of kube-proxy so far.
@@ -147,19 +149,28 @@ pub struct SwitchHistory {
     state: Option<TakeoverState>,
     /// Whether the last check that could tell saw a reset.
     seen_reset: bool,
+    /// Whether the last check was forbidden to read the ConfigMap.
+    forbidden: bool,
 }
 
 impl SwitchHistory {
     /// Returns the state to report, if there is one. `seen` is `None` if the check
-    /// could not tell, which changes nothing. A reset only counts if it is seen twice
-    /// in a row, so that a rolling restart is not mistaken for one.
+    /// could not tell, which keeps the state. A reset only counts if it is seen twice
+    /// in a row, so that a rolling restart is not mistaken for one. If two checks in a
+    /// row are forbidden, a state that was known becomes `Unknown`.
     pub fn update(&mut self, seen: Option<SeenSwitch>) -> Option<TakeoverState> {
+        let forbidden_before = self.forbidden;
+        self.forbidden = seen == Some(SeenSwitch::Forbidden);
         let Some(seen) = seen else { return self.state };
         match seen {
             SeenSwitch::NotComplete => self.state = None,
             SeenSwitch::InPlace => self.state = Some(TakeoverState::InPlace),
             SeenSwitch::Reset if self.seen_reset => self.state = Some(TakeoverState::Bypassed),
             SeenSwitch::Reset => {}
+            SeenSwitch::Forbidden if forbidden_before => {
+                self.state = self.state.map(|_| TakeoverState::Unknown);
+            }
+            SeenSwitch::Forbidden => return self.state,
         }
         self.seen_reset = seen == SeenSwitch::Reset;
         self.state
@@ -367,6 +378,87 @@ mod tests {
                     (None, IN_PLACE),
                     (Some(Reset), BYPASSED),
                     (None, BYPASSED),
+                ],
+            ),
+        ] {
+            let mut history = SwitchHistory::default();
+            for (number, (seen, expected)) in checks_and_states.into_iter().enumerate() {
+                assert_eq!(history.update(seen), expected, "{case}: check {number}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_two_refusals_in_a_row_end_what_is_known() {
+        use SeenSwitch::{Forbidden, InPlace, NotComplete, Reset};
+        const IN_PLACE: Option<TakeoverState> = Some(TakeoverState::InPlace);
+        const BYPASSED: Option<TakeoverState> = Some(TakeoverState::Bypassed);
+        const UNKNOWN: Option<TakeoverState> = Some(TakeoverState::Unknown);
+
+        for (case, checks_and_states) in [
+            (
+                "in place before, and again later",
+                vec![
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                    (Some(Forbidden), UNKNOWN),
+                    (Some(Forbidden), UNKNOWN),
+                    (None, UNKNOWN),
+                    (Some(InPlace), IN_PLACE),
+                ],
+            ),
+            (
+                "reset before, and again later",
+                vec![
+                    (Some(Reset), None),
+                    (Some(Reset), BYPASSED),
+                    (Some(Forbidden), BYPASSED),
+                    (Some(Forbidden), UNKNOWN),
+                    (Some(Reset), UNKNOWN),
+                    (Some(Reset), BYPASSED),
+                ],
+            ),
+            (
+                "one refusal keeps a reset that was seen once",
+                vec![
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Reset), IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                    (Some(Reset), BYPASSED),
+                ],
+            ),
+            (
+                "two refusals forget a reset that was seen once",
+                vec![
+                    (Some(Reset), None),
+                    (Some(Forbidden), None),
+                    (Some(Forbidden), None),
+                    (Some(Reset), None),
+                    (Some(Reset), BYPASSED),
+                ],
+            ),
+            (
+                "another error in between",
+                vec![
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                    (None, IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                ],
+            ),
+            (
+                "never switched",
+                vec![(Some(Forbidden), None), (Some(Forbidden), None)],
+            ),
+            (
+                "deleted after it was forbidden",
+                vec![
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Forbidden), IN_PLACE),
+                    (Some(Forbidden), UNKNOWN),
+                    (Some(NotComplete), None),
                 ],
             ),
         ] {

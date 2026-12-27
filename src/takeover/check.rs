@@ -23,7 +23,7 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub struct TakeoverStates {
     /// The node clients whose kubeconfig exists.
     node_clients: BTreeMap<NodeClient, TakeoverState>,
-    /// Only on a CP node, while kube-proxy is switched, also after a reset.
+    /// Only on a CP node that has seen the switch. `Unknown` if it may no longer read it.
     kube_proxy: Option<TakeoverState>,
 }
 
@@ -125,7 +125,6 @@ impl Checker {
         let seen = match self.read_switch().await {
             Ok(seen) => Some(seen),
             Err(error) => {
-                // Also the usual answer if kube-proxy was never switched.
                 debug!("cannot tell whether kube-proxy was reset: {error:#}");
                 None
             }
@@ -137,13 +136,16 @@ impl Checker {
         if !policy::is_news(previous, state) {
             return;
         }
-        if state == TakeoverState::Bypassed {
-            warn!(
+        match state {
+            TakeoverState::Bypassed => warn!(
                 "kube-proxy was reset and bypasses proreus on this node: \
                 run `proreus enable kube-proxy` on one CP node"
-            );
-        } else {
-            info!("kube-proxy uses proreus");
+            ),
+            TakeoverState::Unknown => info!(
+                "cannot tell any more whether kube-proxy uses proreus: this node may not \
+                read the ConfigMap proreus-kube-proxy, as after `proreus disable kube-proxy`"
+            ),
+            TakeoverState::InPlace => info!("kube-proxy uses proreus"),
         }
     }
 
@@ -163,7 +165,9 @@ impl Checker {
 pub fn render_metrics(states: &TakeoverStates) -> String {
     let node_clients = states.node_clients.iter();
     let node_clients = node_clients.map(|(node_client, &state)| (node_client.process(), state));
-    let kube_proxy = states.kube_proxy.map(|state| (kube_proxy::NAME, state));
+    let kube_proxy = states.kube_proxy;
+    let kube_proxy = kube_proxy.filter(|&state| state != TakeoverState::Unknown);
+    let kube_proxy = kube_proxy.map(|state| (kube_proxy::NAME, state));
     let samples: Vec<_> = node_clients
         .chain(kube_proxy)
         .map(|(name, state)| {
@@ -177,4 +181,28 @@ pub fn render_metrics(states: &TakeoverStates) -> String {
         "Whether the node client is set to use the local endpoint.",
         &samples,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_kube_proxy_only_while_its_state_is_known() {
+        for (kube_proxy, expected) in [
+            (Some(TakeoverState::InPlace), Some("1")),
+            (Some(TakeoverState::Bypassed), Some("0")),
+            (Some(TakeoverState::Unknown), None),
+            (None, None),
+        ] {
+            let states = TakeoverStates {
+                kube_proxy,
+                ..TakeoverStates::default()
+            };
+            let metrics = render_metrics(&states);
+            let sample = "proreus_takeover_in_place{node_client=\"kube-proxy\"} ";
+            let value = metrics.lines().find_map(|line| line.strip_prefix(sample));
+            assert_eq!(value, expected, "{kube_proxy:?}");
+        }
+    }
 }
