@@ -148,11 +148,11 @@ Do this instead, while all nodes still have the old binary:
 
 ### If you have already replaced the binary
 
-Bring all nodes back to the old version first:
+Bring these nodes back to the old version first:
 
 1. If the log of proreus on a node says `unknown field`, it does not start because of a removed setting. Delete the settings in step 3 above from `/etc/proreus/config.toml`, and run `systemctl restart proreus`. The node has API access again.
-2. If you have switched kube-proxy with the new version, switch it back with the new version too, once proreus runs on all nodes. Run `proreus disable kube-proxy` on a control plane node.
-3. On every node with the new binary, [download](#download) the old one with `VERSION=v0.1.0-rc.1`, to the same place, and run its `install`. This also puts the old service file back:
+2. If you have switched kube-proxy with the new version, switch it back with the new version too, once proreus runs on all nodes. Run `proreus disable kube-proxy` on a control plane node that has the new binary.
+3. On every node that had `v0.1.0-rc.1` before and now has the new binary, [download](#download) the old one with `VERSION=v0.1.0-rc.1`, to the same place, and run its `install`. This also puts the old service file back:
 
    ```bash
    proreus install
@@ -160,7 +160,7 @@ Bring all nodes back to the old version first:
 
    If it fails because a component `is not running`, wait a few minutes and run it again: the old version does not wait for components that are still restarting.
 
-Then follow the steps above from the start.
+Then follow the steps above from the start, on all nodes with the old version. Leave nodes that never had it as they are.
 
 ## Uninstall
 
