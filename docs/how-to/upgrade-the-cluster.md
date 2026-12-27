@@ -35,6 +35,10 @@ With kubeadm 1.37 or later and the patch on this node, kubeadm can repair it as 
 kubeadm upgrade node phase addon kube-proxy --patches /etc/kubernetes/patches
 ```
 
+## With Cluster API
+
+Cluster API does not run `kubeadm upgrade`, so kube-proxy stays switched. Neither the patch nor another `enable` is needed, see [Deploy proreus with Cluster API](cluster-api.md#upgrade-kubernetes).
+
 ## Other components
 
 With Cilium instead of kube-proxy, nothing else is needed.

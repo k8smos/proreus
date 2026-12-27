@@ -152,6 +152,26 @@ On Fedora, the worker joined and was rebooted on its own. On Debian, one VM hung
 
 Not tested: x86_64, the download from GitHub, and Fedora with SELinux for containers (`enable_selinux` in containerd), which the examples do not turn on.
 
+### Cluster API
+
+2026-12-27, commit `288e384`, and `809f702` for the last test.
+
+The [example](how-to/cluster-api.md), in rootful Podman 6.2.1 on arm64: Cluster API 1.15.1 with its Docker provider, in a management cluster of kind 0.33.0 with Kubernetes 1.37.0, and kindnet as the CNI plugin. Proreus was the binary from CI, packed like a release and downloaded from a local server, as two versions with the same content. Apart from this server, only the values that the guide names were changed.
+
+| Test | Nodes | Result |
+|---|---|---|
+| New cluster, Kubernetes 1.37.0 | 3 CP nodes, 1 worker | All nodes are taken over without manual steps. A Machine is already ready while the takeover on its node still runs |
+| A CP node deleted, a worker added | 3 CP nodes, 2 workers | The new nodes are taken over. All nodes receive the new backend list |
+| Update of Proreus with a wrong checksum | 3 CP nodes, 2 workers | The new machines do not join, and no other node is replaced |
+| Checksum corrected | 3 CP nodes, 2 workers | The workers are replaced. The CP nodes are only replaced after the failed Machine is deleted |
+| The same update, after `enable kube-proxy` | 3 CP nodes, 2 workers | On all new nodes, kube-proxy is connected to Proreus as well |
+| Existing cluster without Proreus, Kubernetes 1.36.4 | 1 CP node, 1 worker | Cluster API replaces both nodes, and the new ones are taken over |
+| `enable kube-proxy`, an upgrade from Kubernetes 1.36.4 to 1.37.0, then another worker | 3 CP nodes, 1 worker, then 2 | All nodes are replaced. Without the kubeadm patch or another `enable`, the DaemonSet still uses `proreus-kube-proxy`, and kube-proxy 1.37.0 is connected to Proreus on all nodes, also on the added one |
+
+Commit `288e384` still switched kube-proxy by changing kubeadm's ConfigMap, so the update test above used that method.
+
+The Docker provider does not run cloud-init, but runs its commands itself, one by one. Not tested: a machine that runs cloud-init, another infrastructure provider, the Ignition format of Cluster API, x86_64, and the download from GitHub.
+
 ### In kind
 
 2026-12-21. The last column is the commit that recorded the result.
