@@ -78,6 +78,9 @@ write_files:
       [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
       runtime_type = "io.containerd.runc.v2"
       options = { SystemdCgroup = true }
+      # Fedora has its CNI plugins in the second directory.
+      [plugins."io.containerd.cri.v1.runtime".cni]
+      bin_dirs = ["/opt/cni/bin", "/usr/libexec/cni"]
   - path: /usr/local/sbin/install-kubernetes
     permissions: "0755"
     content: |

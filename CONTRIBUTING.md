@@ -95,4 +95,31 @@ Use [Conventional Commits](https://www.conventionalcommits.org/), for example `f
 ## Releases
 
 1. Set the version in `Cargo.toml`, in the download commands in `docs` and in the `examples`, together with `Cargo.lock`, and merge it.
-2. Tag that commit on `main` with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
+2. Run the [checks on real machines](#checks-on-real-machines) with the binary that CI built for this commit, and add their results to [docs/results.md](docs/results.md).
+3. Tag that commit on `main` with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
+
+### Checks on real machines
+
+Some checks need real machines or a lot of time, so CI does not run them. Each is a script in [tests/release](tests/release), and `--help` explains its options:
+
+| Script | What it checks | Clusters | Time |
+|---|---|---|---|
+| `nodes.sh` | Reboots, power loss and `kubeadm upgrade` | One each with Debian, Flatcar and Fedora with SELinux enforcing | 15 minutes each |
+| `long-run.sh` | Memory, CPU, restarts and warnings, while kubelet's certificate is rotated | Any one of them | 7 days |
+| `health-checks.sh` | The load that the health checks of 100 Proreus processes cause on an API server | Any one of them | 4 minutes |
+
+The machines are VMs that you create for this, because the scripts restart them, cut their power and replace certificates. Each cluster needs 3 CP nodes and a worker:
+
+1. Create it with the [examples for provisioning](docs/how-to/provision.md), with the minor version of Kubernetes before the latest one, so that there is something to upgrade to.
+2. Install a CNI plugin, and run `proreus enable kube-proxy`.
+3. Run `health-checks.sh` and `long-run.sh` before `nodes.sh`, which upgrades the cluster.
+
+The scripts only know what you pass to them: how to reach the nodes with SSH, and for `nodes.sh` two commands that cut the power of a machine and turn it on again:
+
+```bash
+tests/release/nodes.sh --cp cp1 --cp cp2 --cp cp3 --worker worker1 \
+  --power-off ./power-off.sh --power-on ./power-on.sh \
+  --kubernetes 1.38.0 --output nodes.md
+```
+
+Each script ends with `PASSED` or `FAILED`, and exits with 0 only if it passed. It writes its results as Markdown. Before you add them to the document, replace the version with the tested commit, and add what was not tested. If a script fails, do not just run it again: open an issue with its output.
