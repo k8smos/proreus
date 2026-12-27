@@ -152,6 +152,53 @@ On Fedora, the worker joined and was rebooted on its own. On Debian, one VM hung
 
 Not tested: x86_64, the download from GitHub, and Fedora with SELinux for containers (`enable_selinux` in containerd), which the examples do not turn on.
 
+### Checks before a release
+
+2026-12-27, commit `e807715`, with the scripts in [tests/release](../tests/release).
+
+3 CP nodes and 1 worker for each system, as local arm64 VMs, with Kubernetes 1.37.4, flannel and kube-proxy switched. Proreus was the binary from CI, installed with `proreus install`.
+
+| System | containerd |
+|---|---|
+| Debian 13, image 20261217-2695 | 2.4.3 |
+| Fedora 45, image 45-1.4, SELinux enforcing | 2.4.3 |
+| Flatcar 4757.2.6 | 2.3.5 |
+
+`nodes.sh` passed on all three:
+
+| Test | Debian | Fedora | Flatcar |
+|---|---|---|---|
+| A worker, then a CP node rebooted | All node clients use Proreus again | The same | The same |
+| All nodes rebooted at once, time until all node clients use Proreus again | 128 seconds | 91 seconds | 49 seconds |
+| Power of a CP node cut for 90 seconds, which is also the cluster endpoint | The others stay `Ready`, and it recovers | The same | The same |
+| Time until no other node had a connection to it | 22 seconds | 20 seconds | 19 seconds |
+| Power of a worker cut for 90 seconds | The others stay `Ready`, and it recovers | The same | The same |
+| `kubeadm upgrade` from 1.37.4 to 1.38.0 with the patch, without draining | The takeover stays in place on all nodes, and kube-proxy stays switched | The same | The same |
+| SELinux denials during all of these tests | – | None in the audit log | – |
+
+`long-run.sh` passed on Debian, **shortened to 30 minutes** with a sample every 15 seconds. At the start, every kubelet got a certificate for 10 minutes, and replaced it by itself. The old certificates expired during the run.
+
+| Node | Memory after a tenth of the run | At the end | CPU per hour | Restarts | Warnings | Certificate rotated | Samples, longest gap |
+|---|---|---|---|---|---|---|---|
+| cp1 | 7272 kB | 7264 kB | 3924 ms | 0 | 0 | After 6 minutes | 115, 17 s |
+| cp2 | 7136 kB | 7168 kB | 2809 ms | 0 | 0 | After 8 minutes | 115, 17 s |
+| cp3 | 7172 kB | 7164 kB | 3189 ms | 0 | 0 | After 6 minutes | 115, 17 s |
+| worker1 | 6832 kB | 6848 kB | 2511 ms | 0 | 0 | After 5 minutes | 115, 17 s |
+
+`health-checks.sh` passed on Debian. 100 processes on the worker, each with the default interval of 5 seconds, checked every API server, and used 6.8 MB of memory each (median). "Without them", only the 4 nodes and the probes of kubelet send such requests. Each value was measured for 60 seconds:
+
+| API server on | CPU without them, before and after | CPU with them | Difference for each check | Checks per second | Average duration of a check |
+|---|---|---|---|---|---|
+| cp1 | 33 and 26 ms/s | 79 ms/s | 2.5 ms | 21.8, before 1.8 | 0.6 ms, before 2.1 ms |
+| cp2 | 33 and 25 ms/s | 76 ms/s | 2.3 ms | 21.9, before 1.8 | 0.6 ms, before 2.4 ms |
+| cp3 | 29 and 27 ms/s | 78 ms/s | 2.5 ms | 22.0, before 1.8 | 0.6 ms, before 2.6 ms |
+
+So the checks of 100 nodes cost an API server about 5% of a CPU.
+
+Finding: **Pods did not start on Fedora**, although all nodes were `Ready`. Fedora installs its CNI plugins in `/usr/libexec/cni`, but containerd only looked in `/opt/cni/bin`, also with the [examples for cloud-init](how-to/provision.md) until then. This has nothing to do with Proreus, but `kubeadm upgrade` failed because of it. The examples now name both directories. The results above are from a new cluster with this setting, which was not created with the examples themselves.
+
+Not tested: a run of the full 7 days, `long-run.sh` and `health-checks.sh` on Fedora and Flatcar, x86_64, physical machines, the download from GitHub, and SELinux for containers.
+
 ### Cluster API
 
 2026-12-27, commit `288e384`, and `809f702` for the last test.
