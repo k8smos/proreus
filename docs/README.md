@@ -8,6 +8,7 @@
 
 - [Install, update and uninstall proreus](how-to/install.md)
 - [Deploy proreus while provisioning nodes](how-to/provision.md), with Ignition or cloud-init
+- [Deploy proreus with Cluster API](how-to/cluster-api.md)
 - [Switch kube-proxy to proreus](how-to/switch-kube-proxy.md)
 - [Use Cilium with proreus](how-to/use-with-cilium.md)
 - [Upgrade a cluster that uses proreus](how-to/upgrade-the-cluster.md)

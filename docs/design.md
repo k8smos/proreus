@@ -317,7 +317,7 @@ Without seeds, `install` uses the original address in `kubelet.conf` (the cluste
 `install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. After joining, `proreus takeover` does the rest. It only needs a running Proreus and `/etc/proreus/config.toml`, and never changes the service or the permissions. A node that joined with a [discovery file](#optional-workers-join-with-a-discovery-file) needs it too, for the annotation. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. Join the cluster after Proreus has started, and only once: with Ignition, a service does this, which is skipped when `kubelet.conf` already exists; cloud-init runs its commands only at the first boot. See the [examples](how-to/provision.md).
-- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and run `proreus takeover` in `postKubeadmCommands`.
+- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), start it in `preKubeadmCommands`, and run `proreus takeover` in `postKubeadmCommands`. See the [example](how-to/cluster-api.md).
 - **Images** (such as ParticleOS): include Proreus at build time.
 
 ### Supported operating systems
@@ -383,6 +383,8 @@ Both can be run again after an interruption.
 The annotation means that the switch was completed. If the DaemonSet does not use the ConfigMap then, something has reset it. Without the annotation, `enable` or `disable` is still running, or was interrupted. During a rollout, the nodes that it has not reached yet look the same as after a reset, so nothing else tells the two apart.
 
 `kubeadm upgrade` writes the DaemonSet again, on the CP node that is upgraded last. From Kubernetes 1.37 on, it can apply the same patch with `--patches`, which keeps the switch. kubeadm does not remember the directory, so the patch must be on every CP node and used at every upgrade. Otherwise kube-proxy is reset, and `enable` has to be run again.
+
+Cluster API does not run `kubeadm upgrade`. It only changes the image in the DaemonSet, which [keeps the switch](results.md#cluster-api) without the patch.
 
 #### Noticing a reset
 

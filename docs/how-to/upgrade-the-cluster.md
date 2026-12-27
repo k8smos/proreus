@@ -45,6 +45,10 @@ journalctl --unit proreus --priority warning | grep 'enable kube-proxy'
 
 If you collect the [metrics](../reference/metrics.md), `proreus_takeover_in_place{node_client="kube-proxy"}` changes to 0 on every control plane node. Within 5 minutes after the repair, it is 1 again. Workers do not report this.
 
+## With Cluster API
+
+Cluster API does not run `kubeadm upgrade`, so kube-proxy stays switched. Neither the patch nor another `enable` is needed, see [Deploy proreus with Cluster API](cluster-api.md#upgrade-kubernetes).
+
 ## Other components
 
 With Cilium instead of kube-proxy, nothing else is needed.
