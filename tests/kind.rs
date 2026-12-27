@@ -648,6 +648,13 @@ impl Cluster {
             metrics.trim(),
             "proreus_takeover_in_place{node_client=\"kubelet\"} 1"
         );
+        for node in NODES {
+            self.run(
+                node,
+                "sed -i '/^metrics_listen/d' /etc/proreus/config.toml && systemctl restart proreus",
+            );
+            self.wait_for(node, USE_API, "ok");
+        }
     }
 
     fn check_interrupted_disable(&self, original: &OriginalKubeProxy) {
