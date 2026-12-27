@@ -1337,6 +1337,7 @@ name = "proreus"
 version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "fastrand",
  "futures",
  "http",

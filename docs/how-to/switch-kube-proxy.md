@@ -8,16 +8,16 @@ On one control plane node, as root:
 proreus enable kube-proxy
 ```
 
-This restarts kube-proxy node by node. If a node does not have proreus yet, the command names it and changes nothing. If kube-proxy cannot connect through proreus, the original address is restored.
+This restarts kube-proxy node by node. If a node does not have proreus yet, the command names it and changes nothing. If kube-proxy cannot connect through proreus, the command switches it back to the original address.
 
 The command does not change kubeadm's ConfigMap. It creates one of its own, `proreus-kube-proxy`, and patches the DaemonSet to use it.
 
 ## Keep the switch during upgrades
 
-`kubeadm upgrade` writes the DaemonSet again, which resets the switch. From Kubernetes 1.37 on, kubeadm can apply the change itself. Put the patch on **every** control plane node, with the version of proreus that you use:
+`kubeadm upgrade` writes the DaemonSet again, which resets the switch. From Kubernetes 1.37 on, kubeadm can apply the change itself. Put the patch on **every** control plane node, with the version of proreus that you use. The patch is available from `v0.1.0-rc.2` on; check that it has been [released](https://github.com/k8smos/proreus/releases):
 
 ```bash
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0-rc.2
 PATCH=kubeproxydaemonset+strategic.json
 mkdir -p /etc/kubernetes/patches
 curl -fsSL -o "/etc/kubernetes/patches/$PATCH" \

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::digest;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{ConfigMap, Node, Pod, PodSpec};
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
@@ -26,9 +27,9 @@ pub const NODE_MARK: &str = "proreus/listen";
 /// The annotation of the ConfigMap of proreus while the switch is complete. If
 /// kube-proxy does not use proreus then, something else has reset it.
 const SWITCHED: &str = "proreus/switched";
-/// The annotation of the Pods that holds the address they started with. Changing
-/// it restarts them.
-const SERVER: &str = "proreus/server";
+/// The annotation of the Pods that holds a hash of the kubeconfig they started
+/// with. Changing it restarts them.
+const KUBECONFIG_HASH: &str = "proreus/kubeconfig-sha256";
 
 pub const NAME: &str = "kube-proxy";
 /// The ConfigMap of proreus, and the Role and RoleBinding that let all nodes read it.
@@ -69,7 +70,7 @@ pub async fn enable() -> Result<()> {
             "Restarting kube-proxy on all nodes to use {} ...",
             local.server
         );
-        let mut result = switch(&client, &kubeconfig, &local).await;
+        let mut result = switch(&client, &kubeconfig).await;
         if result.is_ok() {
             wait_for_rollout(&client).await?;
             result = wait_for_this_node(listen, true).await;
@@ -78,8 +79,8 @@ pub async fn enable() -> Result<()> {
             eprintln!("Failed: {error:#}");
             switch_back(&client, listen, &original)
                 .await
-                .context("kube-proxy could not use proreus, and was not restored: run `proreus disable kube-proxy`")?;
-            bail!("kube-proxy could not use proreus, and was restored\n{REMOVE_PATCH}");
+                .context("kube-proxy could not use proreus, and was not switched back: run `proreus disable kube-proxy`")?;
+            bail!("kube-proxy could not use proreus, and was switched back\n{REMOVE_PATCH}");
         }
         set_mark(&client, true)
             .await
@@ -100,30 +101,80 @@ the next `kubeadm upgrade` makes kube-proxy wait for a ConfigMap that does not e
 /// Points kube-proxy at its original address again.
 pub async fn disable() -> Result<()> {
     let (client, listen) = connect().await?;
-    let original = original_address(&kubeadm_kubeconfig(&client).await?, listen)?;
+    let kubeadm_map = config_maps(&client).get_opt(NAME).await?;
     let map = config_maps(&client).get_opt(OWN_NAME).await?;
-    let set = daemon_sets(&client).get(NAME).await?;
-    // The ConfigMap is deleted last, so without it nothing is left to do.
-    if map.is_none() && !is_patched(&set) {
-        println!("kube-proxy does not use proreus.");
-        return Ok(());
+    let set = daemon_sets(&client).get_opt(NAME).await?;
+    match disable_step(kubeadm_map.as_ref(), map.as_ref(), set.as_ref()) {
+        DisableStep::Nothing => {
+            if let Some(map) = &kubeadm_map {
+                original_address(kubeconfig_of_kubeadm(map)?, listen)?;
+            }
+            println!("kube-proxy does not use proreus.");
+        }
+        DisableStep::SwitchBack(kubeadm_map) => {
+            let original = original_address(kubeconfig_of_kubeadm(kubeadm_map)?, listen)?;
+            cluster::user_name(Path::new(cluster::ADMIN_KUBECONFIG), &original)
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot use the original address {}; nothing was changed",
+                        original.server
+                    )
+                })?;
+            switch_back(&client, listen, &original).await?;
+            println!("Done. kube-proxy uses {} again.", original.server);
+        }
+        DisableStep::OnlyRemove { patched } => {
+            if patched {
+                patch_daemon_set(&client, unpatch()).await?;
+            }
+            delete_objects(&client).await?;
+            println!("Done. Everything that `proreus enable kube-proxy` created was removed.");
+            if set.is_some() {
+                println!(
+                    "But kubeadm's ConfigMap {NAME} does not exist, so new kube-proxy Pods cannot"
+                );
+                println!(
+                    "start. Create it again, or delete the DaemonSet if you do not need kube-proxy."
+                );
+            }
+        }
     }
-    cluster::user_name(Path::new(cluster::ADMIN_KUBECONFIG), &original)
-        .await
-        .with_context(|| {
-            format!(
-                "cannot use the original address {}; nothing was changed",
-                original.server
-            )
-        })?;
-    switch_back(&client, listen, &original).await?;
-    println!("Done. kube-proxy uses {} again.", original.server);
     println!("{REMOVE_PATCH}");
     Ok(())
 }
 
+/// What is left to do for `disable`.
+#[derive(Debug, PartialEq)]
+enum DisableStep<'a> {
+    Nothing,
+    /// Holds kubeadm's ConfigMap, which has the original address.
+    SwitchBack(&'a ConfigMap),
+    /// kube-proxy cannot restart, because something of kubeadm is missing. `patched`
+    /// is whether its DaemonSet still uses the ConfigMap of proreus.
+    OnlyRemove {
+        patched: bool,
+    },
+}
+
+fn disable_step<'a>(
+    kubeadm_map: Option<&'a ConfigMap>,
+    map: Option<&ConfigMap>,
+    set: Option<&DaemonSet>,
+) -> DisableStep<'a> {
+    let patched = set.is_some_and(is_patched);
+    // The ConfigMap is deleted last, so without it nothing is left to do.
+    if map.is_none() && !patched {
+        return DisableStep::Nothing;
+    }
+    match (kubeadm_map, set) {
+        (Some(kubeadm_map), Some(_)) => DisableStep::SwitchBack(kubeadm_map),
+        _ => DisableStep::OnlyRemove { patched },
+    }
+}
+
 /// Creates what kube-proxy needs to use proreus, then makes the DaemonSet use it.
-async fn switch(client: &Client, kubeconfig: &str, local: &Address) -> Result<()> {
+async fn switch(client: &Client, kubeconfig: &str) -> Result<()> {
     // While the Pods restart, some do not use proreus yet, which is not a reset.
     remove_mark(client).await?;
     let map = json!({
@@ -139,9 +190,26 @@ async fn switch(client: &Client, kubeconfig: &str, local: &Address) -> Result<()
         .with_context(|| format!("creating the {OWN_NAME} ConfigMap"))?;
     allow_reading(client).await?;
 
+    patch_daemon_set(client, patch_for(kubeconfig)?).await
+}
+
+/// Makes the DaemonSet use the ConfigMap of proreus. Any change of `kubeconfig`
+/// restarts the Pods, because kube-proxy only reads it at the start.
+fn patch_for(kubeconfig: &str) -> Result<Value> {
+    let hash = digest::digest(&digest::SHA256, kubeconfig.as_bytes());
+    let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     let mut patch: Value = serde_json::from_str(PATCH)?;
-    patch["spec"]["template"]["metadata"] = json!({"annotations": {SERVER: local.server}});
-    patch_daemon_set(client, patch).await
+    patch["spec"]["template"]["metadata"] = json!({"annotations": {KUBECONFIG_HASH: hash}});
+    Ok(patch)
+}
+
+/// Undoes `patch_for`.
+fn unpatch() -> Value {
+    let volume = json!({"name": NAME, "projected": null, "configMap": {"name": NAME}});
+    json!({"spec": {"template": {
+        "metadata": {"annotations": {KUBECONFIG_HASH: null}},
+        "spec": {"volumes": [volume]},
+    }}})
 }
 
 /// Lets all nodes read the ConfigMap of proreus.
@@ -151,23 +219,22 @@ async fn allow_reading(client: &Client) -> Result<()> {
         .context("applying deploy/kube-proxy-rbac.yaml")
 }
 
-/// Undoes `switch`. The ConfigMap goes last: Pods that still use it cannot start
-/// without it, and it shows that this has to be run again after an interruption.
+/// Undoes `switch`.
 async fn switch_back(client: &Client, listen: SocketAddr, original: &Address) -> Result<()> {
     println!(
         "Restarting kube-proxy on all nodes to use {} ...",
         original.server
     );
     remove_mark(client).await?;
-    let volume = json!({"name": NAME, "projected": null, "configMap": {"name": NAME}});
-    let patch = json!({"spec": {"template": {
-        "metadata": {"annotations": {SERVER: null}},
-        "spec": {"volumes": [volume]},
-    }}});
-    patch_daemon_set(client, patch).await?;
+    patch_daemon_set(client, unpatch()).await?;
     wait_for_rollout(client).await?;
     wait_for_this_node(listen, false).await?;
+    delete_objects(client).await
+}
 
+/// The ConfigMap goes last: Pods that still use it cannot start without it, and it
+/// shows that `disable` has to be run again after an interruption.
+async fn delete_objects(client: &Client) -> Result<()> {
     let params = DeleteParams::default();
     let bindings = Api::<RoleBinding>::namespaced(client.clone(), NAMESPACE);
     unless_missing(bindings.delete(OWN_NAME, &params).await)?;
@@ -224,28 +291,65 @@ fn uses_own_config_map(pod: &PodSpec) -> bool {
     })
 }
 
+/// Which ConfigMaps point kube-proxy at the local endpoint.
+#[derive(Debug, PartialEq, Eq)]
+struct Switched {
+    own: bool,
+    /// Version 0.1.0-rc.1 changed kubeadm's ConfigMap instead.
+    kubeadm: bool,
+}
+
+impl Switched {
+    fn new(
+        own: Option<&ConfigMap>,
+        kubeadm: Option<&ConfigMap>,
+        listen: SocketAddr,
+    ) -> Result<Self> {
+        let uses = |name: &str, map: Option<&ConfigMap>| -> Result<bool> {
+            let Some(map) = map else { return Ok(false) };
+            let address = kubeconfig_of(map).and_then(kubeconfig::parse);
+            let address = address.with_context(|| format!("in the {name} ConfigMap"))?;
+            Ok(address.uses(listen))
+        };
+        Ok(Self {
+            own: uses(OWN_NAME, own)?,
+            kubeadm: uses(NAME, kubeadm)?,
+        })
+    }
+
+    /// Reads the ConfigMaps with the credentials of kubelet.
+    async fn read(kubelet: &Path, address: &Address, listen: SocketAddr) -> Result<Self> {
+        let maps = config_maps(&cluster::client(kubelet, address).await?);
+        let deadline = Instant::now() + FORBIDDEN_LIMIT;
+        let own = get_if_allowed(&maps, OWN_NAME, deadline).await?;
+        // kubelet may only read it while a kube-proxy Pod is on its node.
+        let kubeadm = get_if_allowed(&maps, NAME, deadline).await?;
+        Self::new(own.as_ref(), kubeadm.as_ref(), listen)
+    }
+}
+
 /// Whether kube-proxy was switched to `listen` and not switched back, also if
 /// something has reset it since.
 pub async fn was_switched(kubelet: &Path, address: &Address, listen: SocketAddr) -> Result<bool> {
-    let maps = config_maps(&cluster::client(kubelet, address).await?);
-    let deadline = Instant::now() + FORBIDDEN_LIMIT;
+    let switched = Switched::read(kubelet, address, listen).await?;
+    Ok(switched.own || switched.kubeadm)
+}
+
+/// `None` if the ConfigMap does not exist, or is still forbidden at the deadline.
+async fn get_if_allowed(
+    maps: &Api<ConfigMap>,
+    name: &str,
+    deadline: Instant,
+) -> Result<Option<ConfigMap>> {
     loop {
-        match maps.get(OWN_NAME).await {
-            Ok(map) => {
-                let address = kubeconfig_of(&map).and_then(kubeconfig::parse);
-                let address = address.with_context(|| format!("in the {OWN_NAME} ConfigMap"))?;
-                return Ok(address.uses(listen));
-            }
-            Err(kube::Error::Api(status)) if status.code == 404 => return Ok(false),
+        match maps.get_opt(name).await {
             Err(kube::Error::Api(status)) if status.code == 403 => {
                 if Instant::now() >= deadline {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 time::sleep(Duration::from_secs(1)).await;
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading the {OWN_NAME} ConfigMap"));
-            }
+            result => return result.with_context(|| format!("reading the {name} ConfigMap")),
         }
     }
 }
@@ -265,14 +369,20 @@ pub async fn bypasses(
         .list(&on_this_node)
         .await
         .context("reading the kube-proxy Pod of this node")?;
-    let was_switched = was_switched(kubelet, address, listen).await?;
-    Ok(any_bypasses(&pods.items, was_switched))
+    let switched = Switched::read(kubelet, address, listen).await?;
+    Ok(any_bypasses(&pods.items, &switched))
 }
 
 /// A Pod can use the ConfigMap before it exists: kubeadm can apply the patch first.
-fn any_bypasses(pods: &[Pod], was_switched: bool) -> bool {
+fn any_bypasses(pods: &[Pod], switched: &Switched) -> bool {
     let mut specs = pods.iter().filter_map(|pod| pod.spec.as_ref());
-    specs.any(|pod| !was_switched || !uses_own_config_map(pod))
+    specs.any(|pod| {
+        if uses_own_config_map(pod) {
+            !switched.own
+        } else {
+            !switched.kubeadm
+        }
+    })
 }
 
 async fn connect() -> Result<(Client, SocketAddr)> {
@@ -301,8 +411,11 @@ fn daemon_sets(client: &Client) -> Api<DaemonSet> {
 async fn kubeadm_kubeconfig(client: &Client) -> Result<String> {
     let map = config_maps(client).get_opt(NAME).await?;
     let map = map.context("this cluster has no kube-proxy that kubeadm installed")?;
-    let text = kubeconfig_of(&map).context("in the kube-proxy ConfigMap")?;
-    Ok(text.into())
+    Ok(kubeconfig_of_kubeadm(&map)?.into())
+}
+
+fn kubeconfig_of_kubeadm(map: &ConfigMap) -> Result<&str> {
+    kubeconfig_of(map).context("in the kube-proxy ConfigMap")
 }
 
 fn kubeconfig_of(map: &ConfigMap) -> Result<&str> {
@@ -483,15 +596,116 @@ mod tests {
         };
         let switched = pod(&patch["spec"]["template"]["spec"]["volumes"][0]);
         let reset = pod(&json!({"name": NAME, "configMap": {"name": NAME}}));
-        for (case, pods, was_switched, expected) in [
-            ("no kube-proxy", vec![], false, false),
-            ("switched", vec![switched.clone()], true, false),
-            ("created with the patch", vec![switched], false, true),
-            ("never switched", vec![reset.clone()], false, true),
-            ("reset", vec![reset], true, true),
+        for (case, pods, own, kubeadm, expected) in [
+            ("no kube-proxy", vec![], false, false, false),
+            ("switched", vec![switched.clone()], true, false, false),
+            ("created with the patch", vec![switched], false, false, true),
+            ("never switched", vec![reset.clone()], false, false, true),
+            ("reset", vec![reset.clone()], true, false, true),
+            ("switched by 0.1.0-rc.1", vec![reset], false, true, false),
         ] {
-            assert_eq!(any_bypasses(&pods, was_switched), expected, "{case}");
+            let switched = Switched { own, kubeadm };
+            assert_eq!(any_bypasses(&pods, &switched), expected, "{case}");
         }
+    }
+
+    fn map_with(server: &str) -> ConfigMap {
+        let kubeconfig = format!("clusters: [{{name: a, cluster: {{server: '{server}'}}}}]");
+        serde_json::from_value(json!({"data": {KUBECONFIG: kubeconfig}})).unwrap()
+    }
+
+    #[test]
+    fn finds_the_switch_in_both_config_maps() {
+        let listen = "127.0.0.1:6543".parse().unwrap();
+        let local = map_with("https://127.0.0.1:6543");
+        let original = map_with("https://api.example.com:6443");
+        for (case, own, kubeadm, expected) in [
+            ("no kube-proxy", None, None, (false, false)),
+            ("not switched", None, Some(&original), (false, false)),
+            ("switched", Some(&local), Some(&original), (true, false)),
+            (
+                "another `listen`",
+                Some(&original),
+                Some(&original),
+                (false, false),
+            ),
+            ("switched by 0.1.0-rc.1", None, Some(&local), (false, true)),
+        ] {
+            let switched = Switched::new(own, kubeadm, listen).unwrap();
+            assert_eq!((switched.own, switched.kubeadm), expected, "{case}");
+        }
+        let broken = ConfigMap::default();
+        assert!(Switched::new(Some(&broken), None, listen).is_err());
+        assert!(Switched::new(None, Some(&broken), listen).is_err());
+    }
+
+    #[test]
+    fn disable_does_not_need_what_kubeadm_created() {
+        let patch: Value = serde_json::from_str(PATCH).unwrap();
+        let patched = set_with(&patch["spec"]["template"]["spec"]["volumes"][0]);
+        let reset = set_with(&json!({"name": NAME, "configMap": {"name": NAME}}));
+        let kubeadm = &map_with("https://api.example.com:6443");
+        let own = Some(&map_with("https://127.0.0.1:6543"));
+        let remove = |patched| DisableStep::OnlyRemove { patched };
+        for (case, kubeadm_map, map, set, expected) in [
+            (
+                "switched",
+                Some(kubeadm),
+                own,
+                Some(&patched),
+                DisableStep::SwitchBack(kubeadm),
+            ),
+            (
+                "reset",
+                Some(kubeadm),
+                own,
+                Some(&reset),
+                DisableStep::SwitchBack(kubeadm),
+            ),
+            (
+                "created with the patch",
+                Some(kubeadm),
+                None,
+                Some(&patched),
+                DisableStep::SwitchBack(kubeadm),
+            ),
+            (
+                "not switched",
+                Some(kubeadm),
+                None,
+                Some(&reset),
+                DisableStep::Nothing,
+            ),
+            ("no DaemonSet", Some(kubeadm), own, None, remove(false)),
+            ("no ConfigMap", None, own, Some(&patched), remove(true)),
+            (
+                "reset, no ConfigMap",
+                None,
+                own,
+                Some(&reset),
+                remove(false),
+            ),
+            ("no kube-proxy", None, own, None, remove(false)),
+            ("nothing left", None, None, None, DisableStep::Nothing),
+        ] {
+            assert_eq!(disable_step(kubeadm_map, map, set), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn restarts_after_any_change_of_the_kubeconfig() {
+        let hash = |kubeconfig: &str| {
+            let patch = patch_for(kubeconfig).unwrap();
+            let hash = &patch["spec"]["template"]["metadata"]["annotations"][KUBECONFIG_HASH];
+            hash.as_str().unwrap().to_owned()
+        };
+        let kubeconfig = "server: https://127.0.0.1:6543\ncertificate-authority: old\n";
+        assert_eq!(hash(kubeconfig), hash(kubeconfig));
+        assert_ne!(hash(kubeconfig), hash(&kubeconfig.replace("old", "new")));
+        assert_eq!(
+            hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

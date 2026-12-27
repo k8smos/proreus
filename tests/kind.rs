@@ -469,6 +469,91 @@ impl Cluster {
         self.check_interrupted_disable(&original);
         self.check_failed_switch(&original);
         self.check_patch_before_enable(&original);
+        self.check_disable_without_kubeadm_objects(&original);
+        self.check_old_switch(&original);
+    }
+
+    /// Edits kubeadm's ConfigMap of kube-proxy.
+    fn edit_kube_proxy_config(&self, sed: &str) {
+        self.run(
+            CONTROL_PLANE,
+            &format!(
+                "kubectl get configmap kube-proxy --namespace kube-system --output yaml \
+                    | sed '{sed}' | kubectl replace --filename -"
+            ),
+        );
+    }
+
+    /// Version 0.1.0-rc.1 changed kubeadm's ConfigMap.
+    fn switch_like_an_old_version(&self) {
+        self.edit_kube_proxy_config(&format!(
+            "s|server: https://{CONTROL_PLANE}:6443|server: https://{LOCAL_ENDPOINT}|"
+        ));
+        assert!(
+            self.run(CONTROL_PLANE, KUBE_PROXY_CONFIG)
+                .contains(LOCAL_ENDPOINT)
+        );
+    }
+
+    fn undo_old_switch(&self) {
+        self.edit_kube_proxy_config(&format!(
+            "s|server: https://{LOCAL_ENDPOINT}|server: https://{CONTROL_PLANE}:6443|"
+        ));
+    }
+
+    /// kube-proxy is not restarted here, so only the ConfigMap shows the switch.
+    fn check_old_switch(&self, original: &OriginalKubeProxy) {
+        self.switch_like_an_old_version();
+        self.check_refused_while_switched();
+        let error = self.refused(CONTROL_PLANE, "proreus disable kube-proxy");
+        assert!(error.contains("older version"), "{error}");
+        self.undo_old_switch();
+        self.assert_not_switched(original);
+    }
+
+    /// `disable` removes what `enable` created, even if kubeadm's objects are gone.
+    fn check_disable_without_kubeadm_objects(&self, original: &OriginalKubeProxy) {
+        let run = |script: &str| self.run(CONTROL_PLANE, script);
+        let save = |objects: &str, file: &str| {
+            run(&format!(
+                "kubectl get {objects} --namespace kube-system --output yaml \
+                    | sed -e '/^ *uid: /d' -e 's/^\\( *resourceVersion:\\) .*/\\1 \"\"/' > {file}"
+            ));
+        };
+        save(
+            "configmap/kube-proxy daemonset/kube-proxy",
+            "/root/kubeadm.yaml",
+        );
+        run("proreus enable kube-proxy");
+        save(
+            "configmap/proreus-kube-proxy role/proreus-kube-proxy rolebinding/proreus-kube-proxy",
+            "/root/proreus.yaml",
+        );
+
+        run("kubectl delete configmap kube-proxy --namespace kube-system");
+        let output = run("proreus disable kube-proxy");
+        assert!(
+            output.contains("ConfigMap kube-proxy does not exist"),
+            "{output}"
+        );
+        assert!(output.contains("kubeadm patch"), "{output}");
+        self.refused(CONTROL_PLANE, CREATED_BY_ENABLE);
+        assert_eq!(run(KUBE_PROXY_TEMPLATE), original.template);
+
+        run("kubectl delete daemonset kube-proxy --namespace kube-system");
+        run("kubectl create --filename /root/proreus.yaml");
+        for node in NODES {
+            self.wait_for_connections(node, "kube-proxy", "");
+        }
+        self.check_refused_while_switched();
+        let output = run("proreus disable kube-proxy");
+        assert!(output.contains("kubeadm patch"), "{output}");
+        self.refused(CONTROL_PLANE, CREATED_BY_ENABLE);
+        self.run(WORKER, "proreus restore");
+        self.run(WORKER, "proreus takeover");
+
+        run("kubectl create --filename /root/kubeadm.yaml");
+        self.assert_not_switched(original);
     }
 
     fn copy_patch(&self) {
@@ -521,6 +606,14 @@ impl Cluster {
         self.upgrade_kube_proxy("");
         run("proreus enable kube-proxy");
         self.assert_switched(original);
+
+        // The address stays the same.
+        let generation = run(KUBE_PROXY_GENERATION);
+        self.edit_kube_proxy_config("s/current-context: default/& # changed/");
+        run("proreus enable kube-proxy");
+        assert_ne!(run(KUBE_PROXY_GENERATION), generation);
+        self.edit_kube_proxy_config("s/ # changed//");
+        self.assert_switched(original);
     }
 
     fn check_interrupted_disable(&self, original: &OriginalKubeProxy) {
@@ -535,6 +628,7 @@ impl Cluster {
         self.assert_not_switched(original);
         let output = run("proreus disable kube-proxy");
         assert!(output.contains("does not use proreus"), "{output}");
+        assert!(output.contains("kubeadm patch"), "{output}");
     }
 
     /// In a cluster that was created with the patch, kube-proxy waits for `enable`.
@@ -583,7 +677,7 @@ impl Cluster {
             ),
         );
         assert!(error.contains("not connected to proreus"), "{error}");
-        assert!(error.contains("was restored"), "{error}");
+        assert!(error.contains("was switched back"), "{error}");
         self.assert_not_switched(original);
     }
 
@@ -607,6 +701,15 @@ impl Cluster {
             CONTROL_PLANE,
             "kubectl delete configmap,role,rolebinding proreus-kube-proxy --namespace kube-system",
         );
+
+        self.switch_like_an_old_version();
+        self.run(node, "systemctl disable --now proreus");
+        let error = self.check_kept_service(node, "kubelet.conf");
+        assert!(
+            error.contains("still needed by kube-proxy") && !error.contains("cannot be confirmed"),
+            "{error}"
+        );
+        self.undo_old_switch();
         self.run(node, "proreus uninstall");
     }
 

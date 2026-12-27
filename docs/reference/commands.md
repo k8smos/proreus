@@ -10,7 +10,7 @@ All commands except `--help` and `--version` need root. They exit with 0 on succ
 | `proreus takeover` | Every node | Only takes over the node's components, through proreus that is already running |
 | `proreus restore` | Every node | Only restores the components. Proreus keeps running |
 | `proreus enable kube-proxy` | One control plane node | Makes kube-proxy use proreus on all nodes |
-| `proreus disable kube-proxy` | One control plane node | Restores the original address of kube-proxy on all nodes |
+| `proreus disable kube-proxy` | One control plane node | Switches kube-proxy back to its original address on all nodes |
 | `proreus --help` | | Prints the usage |
 | `proreus --version` | | Prints the version |
 
@@ -51,7 +51,7 @@ It waits up to 3 minutes for each component to run. If a step fails, these chang
 
 It restores the original addresses, and removes the annotation and `/etc/proreus/original/`. The service keeps running, and warns that the components bypass it.
 
-It refuses to run while kube-proxy is switched to proreus, also after an upgrade has reset it, or another program is connected to it, and when a component cannot use its original address. Nothing has been changed then.
+It refuses to run while kube-proxy is switched to proreus, also after an upgrade has reset it or if version 0.1.0-rc.1 switched it, while kube-proxy or another program is connected to it, and when a component cannot use its original address. Nothing has been changed then.
 
 A node without a record of its original address gets the cluster endpoint. This is the case if it joined through proreus, or was taken over by version 0.1.0-rc.1, whose records in `/var/lib/proreus/original/` are ignored because the service could have changed them.
 
@@ -65,12 +65,12 @@ The command changes the following in the namespace `kube-system`:
 |---|---|
 | ConfigMap `proreus-kube-proxy` | Created, with a kubeconfig that points at proreus. The annotation `proreus/switched` is set at the end |
 | Role and RoleBinding `proreus-kube-proxy` | Created: all nodes may read this ConfigMap |
-| DaemonSet `kube-proxy` | Patched to use the ConfigMap, which restarts kube-proxy node by node |
+| DaemonSet `kube-proxy` | Patched to use the ConfigMap, which restarts kube-proxy node by node. The annotation `proreus/kubeconfig-sha256` on the Pods restarts them after any change of the kubeconfig |
 
-If kube-proxy on this node does not connect to proreus, these changes are undone. If the restart takes longer than 10 minutes, the command fails but undoes nothing, and can be run again.
+If kube-proxy on this node does not connect to proreus, it is switched back and these changes are undone. If the restart takes longer than 10 minutes, the command fails but undoes nothing, and can be run again.
 
 Run it again after a `kubeadm upgrade` [without the patch](../how-to/upgrade-the-cluster.md). If kube-proxy is still switched, it only checks the connection.
 
 ## `proreus disable kube-proxy`
 
-It undoes everything that `enable` changed, after checking that the original address works. It also needs `/etc/kubernetes/admin.conf`. If you use the kubeadm patch, [remove it from every control plane node](../how-to/switch-kube-proxy.md#switch-back) afterwards.
+It undoes everything that `enable` changed, after checking that the original address works. If kubeadm's ConfigMap or DaemonSet for kube-proxy no longer exists, it removes the rest without this check and without waiting for a restart. It also needs `/etc/kubernetes/admin.conf`. If you use the kubeadm patch, [remove it from every control plane node](../how-to/switch-kube-proxy.md#switch-back) afterwards.
