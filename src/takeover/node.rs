@@ -352,10 +352,7 @@ async fn wait_for_kubelet(kubelet: &Path, was_ready: bool) -> Result<()> {
 
 async fn node_name(kubelet: &Path, address: &Address) -> Result<String> {
     let user = wait_for_api(kubelet, address).await?;
-    let name = user.strip_prefix("system:node:");
-    Ok(name
-        .with_context(|| format!("{user} is not a node"))?
-        .into())
+    Ok(cluster::node_of(&user)?.into())
 }
 
 async fn get_node(kubelet: &Path, address: &Address) -> Result<Node> {

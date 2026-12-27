@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use proreus::config::Config;
 use proreus::forwarding::FixedValues;
+use rustls::crypto::aws_lc_rs;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
@@ -113,13 +114,12 @@ saved_list = '{}'
             .collect()
     }
 
-    /// The value of the metric for each node client, such as `kubelet 1`.
     /// Empty while the proxy does not serve metrics yet.
-    async fn takeover_metrics(&self) -> Vec<String> {
+    async fn metrics(&self) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let Ok(mut client) = TcpStream::connect(self.metrics).await else {
-            return Vec::new();
+            return String::new();
         };
         let request = b"GET /metrics HTTP/1.1\r\nHost: node\r\n\r\n";
         client.write_all(request).await.unwrap();
@@ -127,10 +127,42 @@ saved_list = '{}'
         client.read_to_string(&mut response).await.unwrap();
         assert!(response.contains("proreus_backend_healthy"), "{response}");
         response
+    }
+
+    /// The value of the metric for each node client, such as `kubelet 1`.
+    async fn takeover_metrics(&self) -> Vec<String> {
+        let metrics = self.metrics().await;
+        metrics
             .lines()
             .filter_map(|line| line.strip_prefix("proreus_takeover_in_place{node_client=\""))
             .map(|sample| sample.replace("\"}", ""))
             .collect()
+    }
+
+    /// The connections to the local endpoint that ended because no API server exists.
+    async fn rejected_connections(&self) -> Option<u32> {
+        let metrics = self.metrics().await;
+        let mut lines = metrics.lines();
+        let value =
+            lines.find_map(|line| line.strip_prefix("proreus_rejected_connections_total "))?;
+        Some(value.parse().unwrap())
+    }
+
+    /// Writes a kubeconfig that is complete enough to send requests.
+    fn write_kubelet_conf(&self) {
+        let kubeconfig = format!(
+            "
+apiVersion: v1
+kind: Config
+clusters: [{{name: test, cluster: {{server: '{}'}}}}]
+users: [{{name: node, user: {{}}}}]
+contexts: [{{name: node@test, context: {{cluster: test, user: node}}}}]
+current-context: node@test
+",
+            self.local()
+        );
+        std::fs::write(self.path("new"), kubeconfig).unwrap();
+        std::fs::rename(self.path("new"), self.path("kubelet.conf")).unwrap();
     }
 
     async fn wait_for_takeover_metrics(&self, expected: &[&str]) {
@@ -240,4 +272,30 @@ async fn warns_once_about_an_unusable_kubeconfig() {
     };
     let expected = "WARN cannot tell whether kubelet bypasses proreus: ";
     assert!(warning.starts_with(expected), "{warning}");
+}
+
+/// Nothing but the check of kube-proxy connects to the local endpoint here.
+#[tokio::test]
+async fn only_a_cp_node_asks_the_cluster_about_kube_proxy() {
+    let _ = aws_lc_rs::default_provider().install_default();
+    let node = Node::start(&[]).await;
+    node.write_kubelet_conf();
+    node.wait_for_takeover_metrics(&["kubelet 1"]).await;
+    // Longer than a connection takes to be rejected.
+    time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(node.rejected_connections().await, Some(0));
+
+    node.write("controller-manager.conf", &node.local());
+    let asked = async {
+        while node.rejected_connections().await == Some(0) {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    time::timeout(LIMIT, asked)
+        .await
+        .expect("a CP node should ask the cluster");
+    // Without an answer, there is nothing to report.
+    node.wait_for_takeover_metrics(&["kubelet 1", "kube-controller-manager 1"])
+        .await;
+    assert_eq!(node.log(), [""; 0]);
 }

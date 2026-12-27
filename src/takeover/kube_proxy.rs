@@ -20,6 +20,7 @@ use tokio::time;
 
 use crate::config::{CONFIG, Config};
 use crate::takeover::kubeconfig::{self, Address};
+use crate::takeover::policy::SeenSwitch;
 use crate::takeover::{cluster, node_client};
 
 /// The annotation of a node that has proreus. Its value is the local endpoint.
@@ -267,10 +268,13 @@ fn unless_missing<T>(result: kube::Result<T>) -> Result<()> {
 /// Whether `enable` finished before, and nothing has changed since.
 fn is_complete(map: Option<&ConfigMap>, kubeconfig: &str, set: &DaemonSet) -> bool {
     let Some(map) = map else { return false };
-    let annotations = map.metadata.annotations.as_ref();
-    let marked = annotations.is_some_and(|annotations| annotations.contains_key(SWITCHED));
     let data = map.data.as_ref().and_then(|data| data.get(KUBECONFIG));
-    marked && data.is_some_and(|data| data == kubeconfig) && is_patched(set)
+    is_marked(map) && data.is_some_and(|data| data == kubeconfig) && is_patched(set)
+}
+
+fn is_marked(map: &ConfigMap) -> bool {
+    let annotations = map.metadata.annotations.as_ref();
+    annotations.is_some_and(|annotations| annotations.contains_key(SWITCHED))
 }
 
 fn is_patched(set: &DaemonSet) -> bool {
@@ -361,16 +365,21 @@ pub async fn bypasses(
     node: &str,
     listen: SocketAddr,
 ) -> Result<bool> {
-    let pods = Api::<Pod>::namespaced(cluster::client(kubelet, address).await?, NAMESPACE);
+    let client = cluster::client(kubelet, address).await?;
+    let pods = pods_of_node(&client, node).await?;
+    let switched = Switched::read(kubelet, address, listen).await?;
+    Ok(any_bypasses(&pods, &switched))
+}
+
+async fn pods_of_node(client: &Client, node: &str) -> Result<Vec<Pod>> {
     let on_this_node = ListParams::default()
         .labels("k8s-app=kube-proxy")
         .fields(&format!("spec.nodeName={node}"));
-    let pods = pods
+    let pods = Api::<Pod>::namespaced(client.clone(), NAMESPACE)
         .list(&on_this_node)
         .await
         .context("reading the kube-proxy Pod of this node")?;
-    let switched = Switched::read(kubelet, address, listen).await?;
-    Ok(any_bypasses(&pods.items, &switched))
+    Ok(pods.items)
 }
 
 /// A Pod can use the ConfigMap before it exists: kubeadm can apply the patch first.
@@ -383,6 +392,36 @@ fn any_bypasses(pods: &[Pod], switched: &Switched) -> bool {
             !switched.kubeadm
         }
     })
+}
+
+/// What this node shows of the switch, read with the credentials of kubelet. Fails if
+/// the node cannot tell.
+pub async fn read_switch(kubelet: &Path, address: &Address) -> Result<SeenSwitch> {
+    let client = cluster::client(kubelet, address).await?;
+    let map = match config_maps(&client).get_opt(OWN_NAME).await {
+        Err(kube::Error::Api(status)) if status.code == 403 => return Ok(SeenSwitch::Forbidden),
+        result => result.with_context(|| format!("reading the {OWN_NAME} ConfigMap"))?,
+    };
+    if !map.as_ref().is_some_and(is_marked) {
+        return Ok(SeenSwitch::NotComplete);
+    }
+    let user = cluster::user_name(kubelet, address).await?;
+    let pods = pods_of_node(&client, cluster::node_of(&user)?).await?;
+    switch_of_pods(&pods).context("no kube-proxy Pod runs on this node")
+}
+
+/// What the Pods show while the switch is marked as complete. `None` without a
+/// Pod. One that is terminating can still be from before the switch.
+fn switch_of_pods(pods: &[Pod]) -> Option<SeenSwitch> {
+    let staying = pods
+        .iter()
+        .filter(|pod| pod.metadata.deletion_timestamp.is_none());
+    let specs: Vec<_> = staying.filter_map(|pod| pod.spec.as_ref()).collect();
+    match specs.as_slice() {
+        [] => None,
+        specs if specs.iter().all(|pod| uses_own_config_map(pod)) => Some(SeenSwitch::InPlace),
+        _ => Some(SeenSwitch::Reset),
+    }
 }
 
 async fn connect() -> Result<(Client, SocketAddr)> {
@@ -606,6 +645,39 @@ mod tests {
         ] {
             let switched = Switched { own, kubeadm };
             assert_eq!(any_bypasses(&pods, &switched), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn sees_a_reset_in_the_pods_that_stay() {
+        let patch: Value = serde_json::from_str(PATCH).unwrap();
+        let pod = |volume: &Value, deleted: Option<&str>| -> Pod {
+            serde_json::from_value(json!({
+                "metadata": {"deletionTimestamp": deleted},
+                "spec": {"containers": [], "volumes": [volume]},
+            }))
+            .unwrap()
+        };
+        let own = &patch["spec"]["template"]["spec"]["volumes"][0];
+        let kubeadm = &json!({"name": NAME, "configMap": {"name": NAME}});
+        let deleted = Some("2026-01-01T00:00:00Z");
+        for (case, pods, expected) in [
+            ("switched", vec![pod(own, None)], Some(SeenSwitch::InPlace)),
+            ("reset", vec![pod(kubeadm, None)], Some(SeenSwitch::Reset)),
+            (
+                "just switched",
+                vec![pod(kubeadm, deleted), pod(own, None)],
+                Some(SeenSwitch::InPlace),
+            ),
+            (
+                "just reset",
+                vec![pod(own, deleted), pod(kubeadm, None)],
+                Some(SeenSwitch::Reset),
+            ),
+            ("between two Pods", vec![pod(kubeadm, deleted)], None),
+            ("no kube-proxy", vec![], None),
+        ] {
+            assert_eq!(switch_of_pods(&pods), expected, "{case}");
         }
     }
 
