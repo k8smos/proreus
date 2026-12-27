@@ -4,7 +4,7 @@ Run all commands as root.
 
 ## Before you start
 
-- Your cluster and nodes are [supported](../reference/support.md): among others, a kubeadm cluster with Kubernetes 1.36 to 1.38, IPv4, and systemd 249 or later.
+- Your kubeadm cluster and its nodes are [supported](../reference/support.md).
 - No node still has `v0.1.0-rc.1`. Otherwise, [remove it first](#upgrade-from-v010-rc1).
 - The node has already joined the cluster. It does not need to be `Ready`, so on a new cluster you can install proreus before the CNI plugin.
 - Port 6543 on `127.0.0.1` is free.
@@ -142,21 +142,25 @@ Do this instead, while all nodes still have the old binary:
    - In `[health]`: `all_unhealthy_interval_ms`, `timeout_ms`, `failure_threshold` and `success_threshold`
    - The whole table `[connection]`
 
-   Their values are [fixed](../design.md#fixed-values) now. If you do not need the other settings either, delete the file, and `install` creates a new one.
+   Their values are [fixed](../design.md#fixed-values) now. The new version also refuses [some ports and paths](../reference/configuration.md) that the old one allowed. If you do not need the other settings either, delete the file, and `install` creates a new one.
 
 4. [Download](#download) and [install](#install) the new version, on a control plane node first. Then [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) again.
 
 ### If you have already replaced the binary
 
-If you have already switched kube-proxy with the new version, run `proreus disable kube-proxy` with it first.
+Bring all nodes back to the old version first:
 
-If the log of proreus says `unknown field`, it does not start because of a removed setting. In any case, put the old version back: [download](#download) it with `VERSION=v0.1.0-rc.1`, to the same place, and run its `install`. This also puts the old service file back:
+1. If the log of proreus on a node says `unknown field`, it does not start because of a removed setting. Delete the settings in step 3 above from `/etc/proreus/config.toml`, and run `systemctl restart proreus`. The node has API access again.
+2. If you have switched kube-proxy with the new version, switch it back with the new version too, once proreus runs on all nodes. Run `proreus disable kube-proxy` on a control plane node.
+3. On every node with the new binary, [download](#download) the old one with `VERSION=v0.1.0-rc.1`, to the same place, and run its `install`. This also puts the old service file back:
 
-```bash
-proreus install
-```
+   ```bash
+   proreus install
+   ```
 
-Once this has worked on every node with the new binary, continue with step 1.
+   If it fails because a component `is not running`, wait a few minutes and run it again: the old version does not wait for components that are still restarting.
+
+Then follow the steps above from the start.
 
 ## Uninstall
 

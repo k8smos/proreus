@@ -16,7 +16,7 @@ Not supported:
 - IPv6 and dual-stack
 - Kubernetes 1.35 and earlier
 - Talos, which has KubePrism for the same purpose, and Bottlerocket
-- [Upgrading from `v0.1.0-rc.1`](../how-to/install.md#upgrade-from-v010-rc1)
+- [Upgrading directly from `v0.1.0-rc.1`](../how-to/install.md#upgrade-from-v010-rc1)
 
 ## Tested
 
@@ -33,8 +33,8 @@ The [results](../results.md) contain every test, with its versions and dates. In
 Not tested:
 
 - RHEL and its derivatives
-- x86_64 on virtual or physical machines. On x86_64, only the automatic tests run, in kind
-- Physical machines
+- Physical machines, and x86_64 on virtual machines. On x86_64, only the automatic tests run, in kind
+- The download from GitHub: the tests used binaries from CI
 - The full run of 7 days that is planned before `v0.1.0`. So far, it was only run for 30 minutes
 - SELinux for containers (`enable_selinux` in containerd)
 
@@ -42,7 +42,7 @@ Not tested:
 
 **Availability**
 
-- When proreus itself does not run, nothing bypasses it: the components of this node have no API access until systemd has started it again. Running Pods are not affected.
+- When proreus itself does not run, there is no fallback: the components of this node have no API access until systemd has started it again. If this takes longer, the node becomes `NotReady`, as with any loss of the API.
 - [Updating or restarting](../how-to/install.md#update-proreus) proreus interrupts the connections of this node.
 - A failed API server is noticed after 10 to 25 seconds with the default settings. Connections to it can hang until then.
 - When etcd has no quorum, proreus cannot help. A CP node that restarts at that time can start its etcd [a few minutes late](../results.md#on-flatcar), but recovers by itself.
@@ -58,7 +58,7 @@ Not tested:
 - With Kubernetes 1.36, or without the kubeadm patch, `kubeadm upgrade` [resets kube-proxy](../how-to/upgrade-the-cluster.md).
 - Once kube-proxy or Cilium use proreus, every new node needs proreus too.
 - There is no command for Cilium, only [a guide](../how-to/use-with-cilium.md).
-- There is no health check endpoint. [Check the path to the API](../how-to/install.md#check-the-path-to-the-api) with `curl` instead.
+- Proreus has no endpoint that reports its own state. [Check the path to the API](../how-to/install.md#check-the-path-to-the-api) with `curl` instead.
 - Proreus only serves the components of its own node. `kubectl` on other machines, CI and joining nodes keep using the [cluster endpoint](../design.md#recommendations-for-the-cluster-endpoint).
 
 ## Compatibility

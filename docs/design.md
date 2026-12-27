@@ -29,9 +29,9 @@ It does not include:
 
 - An entry point for external `kubectl`, CI or joining nodes; these keep using the cluster endpoint (a router, load balancer, VIP or DNS)
 - Automatic configuration of Cilium (documentation only)
-- Migration from version 0.1.0-rc.1
+- A direct upgrade from version 0.1.0-rc.1
 - A command that generates the discovery file
-- IPv6 and dual-stack
+- IPv6 and dual-stack clusters, although AAAA records of seeds are used
 - DNS SRV, a static Pod mode, deb/rpm packages, issuing or rotating dedicated certificates
 
 ## Architecture
