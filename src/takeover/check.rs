@@ -122,7 +122,7 @@ impl Checker {
     }
 
     async fn check_kube_proxy(&mut self) {
-        let seen = match self.see_switch().await {
+        let seen = match self.read_switch().await {
             Ok(seen) => Some(seen),
             Err(error) => {
                 // Also the usual answer if kube-proxy was never switched.
@@ -147,15 +147,15 @@ impl Checker {
         }
     }
 
-    /// All nodes share the switch, so the workers leave the requests to the CP nodes.
-    async fn see_switch(&self) -> Result<SeenSwitch> {
+    /// All nodes share the switch, so workers send no requests, and have nothing to report.
+    async fn read_switch(&self) -> Result<SeenSwitch> {
         let path = |node_client: NodeClient| self.kubeconfig_dir.join(node_client.file_name());
         let is_cp_node = path(NodeClient::ControllerManager).exists();
         if !is_cp_node {
             return Ok(SeenSwitch::NotComplete);
         }
         let local = cluster::local_endpoint(self.listen);
-        kube_proxy::seen_switch(&path(NodeClient::Kubelet), &local).await
+        kube_proxy::read_switch(&path(NodeClient::Kubelet), &local).await
     }
 }
 

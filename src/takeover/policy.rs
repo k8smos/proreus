@@ -108,7 +108,7 @@ impl fmt::Display for Dependents {
     }
 }
 
-/// Whether the takeover of a node client is still in place, judged by its kubeconfig.
+/// Whether the takeover of a node client, or the switch of kube-proxy, is still in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakeoverState {
     InPlace,
@@ -126,16 +126,16 @@ pub fn takeover_state(current: Option<&Address>, listen: SocketAddr) -> Takeover
     }
 }
 
-/// Whether to log a state. `previous` is `None` at the first check of a
-/// kubeconfig, when a takeover that is in place is only what is expected.
+/// Whether to log a state. `previous` is `None` if none was reported
+/// before, when a takeover that is in place is only what is expected.
 pub fn is_news(previous: Option<TakeoverState>, current: TakeoverState) -> bool {
     current != previous.unwrap_or(TakeoverState::InPlace)
 }
 
-/// What one check sees of the switch of kube-proxy.
+/// What one check sees of the switch of kube-proxy, if it can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeenSwitch {
-    /// Also while `enable` or `disable` is still running.
+    /// Never switched, switched back, or `enable` or `disable` is still running.
     NotComplete,
     InPlace,
     Reset,
@@ -323,8 +323,7 @@ mod tests {
         const IN_PLACE: Option<TakeoverState> = Some(TakeoverState::InPlace);
         const BYPASSED: Option<TakeoverState> = Some(TakeoverState::Bypassed);
 
-        // Each check, and the state after it.
-        for (case, checks) in [
+        for (case, checks_and_states) in [
             (
                 "reset and repaired",
                 vec![
@@ -372,7 +371,7 @@ mod tests {
             ),
         ] {
             let mut history = SwitchHistory::default();
-            for (number, (seen, expected)) in checks.into_iter().enumerate() {
+            for (number, (seen, expected)) in checks_and_states.into_iter().enumerate() {
                 assert_eq!(history.update(seen), expected, "{case}: check {number}");
             }
         }

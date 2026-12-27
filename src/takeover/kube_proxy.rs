@@ -395,9 +395,8 @@ fn any_bypasses(pods: &[Pod], switched: &Switched) -> bool {
 }
 
 /// What this node shows of the switch, read with the credentials of kubelet. Fails if
-/// the node cannot tell. Unlike for `was_switched`, 403 says nothing here: the
-/// answer is only a report, and the next check can ask again.
-pub async fn seen_switch(kubelet: &Path, address: &Address) -> Result<SeenSwitch> {
+/// the node cannot tell, unlike `was_switched` also after 403.
+pub async fn read_switch(kubelet: &Path, address: &Address) -> Result<SeenSwitch> {
     let client = cluster::client(kubelet, address).await?;
     let map = config_maps(&client).get_opt(OWN_NAME).await;
     let map = map.with_context(|| format!("reading the {OWN_NAME} ConfigMap"))?;

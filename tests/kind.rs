@@ -52,8 +52,8 @@ const WATCHDOG_TIMEOUTS: &str = "journalctl --sync; \
     journalctl --unit proreus | grep --count 'Watchdog timeout'";
 const RESET_WARNINGS: &str = "journalctl --sync; journalctl --unit proreus --priority warning \
     | grep --count 'proreus enable kube-proxy'";
-const KUBE_PROXY_METRIC: &str = "curl --silent http://127.0.0.1:6544/metrics \
-    | grep '^proreus_takeover_in_place{node_client=\"kube-proxy\"}' | cut -d ' ' -f 2";
+const TAKEOVER_METRICS: &str = "curl --silent --fail http://127.0.0.1:6544/metrics \
+    | grep '^proreus_takeover_in_place{'";
 /// The service looks for a reset when it starts and then every 5 minutes, and needs to
 /// see it twice in a row. One more check may fail while the API server is busy.
 const RESET_LIMIT: Duration = Duration::from_secs(11 * 60);
@@ -628,10 +628,10 @@ impl Cluster {
         self.assert_switched(original);
     }
 
-    /// Only the CP node warns about a reset, and only once.
+    /// Only the CP node warns about a reset. The worker restarts first, so it would
+    /// have warned before the CP node.
     fn check_reset_warning(&self) {
-        for node in NODES {
-            // Neither the switch nor its rollouts were mistaken for a reset.
+        for node in [WORKER, CONTROL_PLANE] {
             self.wait_for(node, RESET_WARNINGS, "0");
             self.run(
                 node,
@@ -640,9 +640,14 @@ impl Cluster {
             );
         }
         self.wait_up_to(RESET_LIMIT, CONTROL_PLANE, RESET_WARNINGS, "1");
-        self.wait_for(CONTROL_PLANE, KUBE_PROXY_METRIC, "0");
+        let metrics = self.run(CONTROL_PLANE, TAKEOVER_METRICS);
+        assert!(metrics.contains("\"kube-proxy\"} 0"), "{metrics}");
         self.wait_for(WORKER, RESET_WARNINGS, "0");
-        self.wait_for(WORKER, KUBE_PROXY_METRIC, "");
+        let metrics = self.run(WORKER, TAKEOVER_METRICS);
+        assert_eq!(
+            metrics.trim(),
+            "proreus_takeover_in_place{node_client=\"kubelet\"} 1"
+        );
     }
 
     fn check_interrupted_disable(&self, original: &OriginalKubeProxy) {
