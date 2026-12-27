@@ -23,6 +23,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 fastrand = "2"
 futures = { version = "0.3", default-features = false }
 http = "1"

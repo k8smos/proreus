@@ -101,3 +101,11 @@ _Avoid_: old address, previous server
 **Restore**:
 Undoing the takeover, so that the node clients use their original address again.
 _Avoid_: rollback, release, uninstall
+
+**Switch**:
+Making kube-proxy use the local endpoint, on all nodes at once. It can be switched back.
+_Avoid_: takeover, which is for the node clients of one node
+
+**Reset**:
+Something other than Proreus undoing the switch, usually `kubeadm upgrade`.
+_Avoid_: restore, switch back
