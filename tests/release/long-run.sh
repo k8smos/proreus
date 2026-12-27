@@ -14,7 +14,10 @@
 #                 next to it, as FILE.csv.
 #
 # The cluster needs Proreus on every node, with kube-proxy switched. This machine
-# has to stay on. A sample that fails, for example without a network, is left out.
+# has to stay on. A sample that fails, for example without a network, is left out,
+# but the run fails if no sample was taken for a twentieth of its time. It also fails
+# after any warning, so that somebody looks at it. Turn off automatic updates that
+# restart the machines.
 #
 # At the start, every kubelet gets a certificate that is only valid for a seventh of
 # the run, for one day at most. kubelet replaces it by itself before it expires. The
@@ -89,7 +92,7 @@ END
   ' "$2" "$CERTIFICATE"
 }
 
-# Prints the process ID, resident memory in kB, CPU time in ms, automatic restarts
+# Prints the time of the node, the process ID, resident memory in kB, CPU time in ms, automatic restarts
 # and the number of warnings since a time.
 sample() {
   # shellcheck disable=SC2016
@@ -99,7 +102,15 @@ sample() {
     cpu=$(awk -v hertz="$(getconf CLK_TCK)" "{printf \"%d\", (\$14 + \$15) * 1000 / hertz}" "/proc/$pid/stat")
     restarts=$(systemctl show --property NRestarts --value proreus)
     warnings=$(journalctl --unit proreus --priority warning --since "@$1" --output cat --quiet | wc -l)
-    echo "$pid,$memory,$cpu,$restarts,$warnings"' "$2"
+    echo "$(date +%s),$pid,$memory,$cpu,$restarts,$warnings"' "$2"
+}
+
+# take_sample NODE: adds a sample to the file, and keeps it as the last one.
+take_sample() {
+  local values
+  values=$(sample "$1" "$(cat "$work/started.$1")") || return 1
+  echo "$values" > "$work/last.$1"
+  echo "$(node_name "$1"),$values" >> "$samples"
 }
 
 # The certificate was replaced, Proreus loaded the new one, and has received the API
@@ -119,16 +130,24 @@ rotated() {
     echo "$replaced"' "$2" "$CERTIFICATE"
 }
 
-# first_and_last NODE FIELD: this field of the sample after a tenth of the run, and
-# of the last one.
-first_and_last() {
-  awk -F, -v node="$(node_name "$1")" -v field="$2" -v from=$((started + duration / 10)) '
-    $2 == node && $1 >= from { if (first == "") first = $field; last = $field }
-    END { print first, last }' "$samples"
+# Prints the number of samples of a node, the longest time between two of them, the
+# memory after a tenth of the run, and the most warnings. The journal may drop old
+# ones during the run, so the last sample is not enough for these.
+summarize() {
+  awk -F, -v node="$(node_name "$1")" -v start="$(cat "$work/started.$1")" -v duration="$duration" '
+    BEGIN { last = start }
+    $1 == node {
+      count++
+      if ($2 - last > gap) gap = $2 - last
+      last = $2
+      if (early == "" && $2 >= start + duration / 10) early = $4
+      if ($7 > warnings) warnings = $7
+    }
+    END { print count + 0, gap + 0, early + 0, warnings + 0 }' "$samples"
 }
 
 parse "$@"
-[ "$duration" -ge 1800 ] || fail "the run must take at least 30 minutes"
+[ "$duration" -ge 1800 ] || { echo "--duration must be at least 30m" >&2; exit 2; }
 lifetime=$((duration / 7))
 [ "$lifetime" -ge 600 ] || lifetime=600
 [ "$lifetime" -le 86400 ] || lifetime=86400
@@ -139,25 +158,27 @@ log "giving every kubelet a certificate for $lifetime seconds"
 for node in $(nodes); do
   shorten_certificate "$node" "$lifetime" > "$work/expiry.$node"
 done
-for node in $(nodes); do wait_until 120 "$node uses Proreus" uses_proreus "$node"; done
-wait_until "$RECOVERY_LIMIT" "all nodes are Ready" all_ready "$first_cp"
+all_use_proreus
 # Proreus looks for a new certificate every 10 seconds.
 sleep 15
 
 started=$(date +%s)
-echo time,node,pid,memory_kb,cpu_ms,restarts,warnings > "$samples"
+echo node,time,pid,memory_kb,cpu_ms,restarts,warnings > "$samples"
 for node in $(nodes); do
   # The clocks of the machines may differ.
   on "$node" 'date +%s' > "$work/started.$node"
-  sample "$node" "$(cat "$work/started.$node")" > "$work/first.$node"
+  take_sample "$node"
+  cp "$work/last.$node" "$work/first.$node"
 done
 log "taking samples for $duration seconds"
 while [ $(($(date +%s) - started)) -lt "$duration" ]; do
   for node in $(nodes); do
-    if sample "$node" "$(cat "$work/started.$node")" > "$work/sample" 2> "$work/reason"; then
-      echo "$(date +%s),$(node_name "$node"),$(cat "$work/sample")" >> "$samples"
-    else
-      log "no sample of $node: $(cat "$work/reason")"
+    take_sample "$node" 2> "$work/reason" || log "no sample of $node: $(cat "$work/reason")"
+    # Now, because the journal may not keep it until the end.
+    if [ ! -e "$work/rotated.$node" ] &&
+      rotated "$node" "$(cat "$work/expiry.$node")" > "$work/rotation" 2>&1; then
+      mv "$work/rotation" "$work/rotated.$node"
+      log "the certificate on $node was rotated"
     fi
   done
   sleep "$interval"
@@ -166,33 +187,32 @@ done
 write_heading "$kubernetes"
 result "A run of $((duration / 3600)) hours and $((duration % 3600 / 60)) minutes with a sample every $interval seconds. At the start, every kubelet got a certificate for $((lifetime / 60)) minutes."
 result
-result '| Node | Memory after a tenth of the run | At the end | CPU per hour | Restarts | Warnings | Certificate rotated |'
-result '|---|---|---|---|---|---|---|'
+result '| Node | Memory after a tenth of the run | At the end | CPU per hour | Restarts | Warnings | Certificate rotated | Samples, longest gap |'
+result '|---|---|---|---|---|---|---|---|'
 problems=''
 for node in $(nodes); do
   name=$(node_name "$node")
-  wait_until 60 "$node answers" sample "$node" "$(cat "$work/started.$node")"
-  IFS=, read -r pid memory cpu restarts warnings < "$work/reason"
-  echo "$(date +%s),$name,$(cat "$work/reason")" >> "$samples"
-  IFS=, read -r first_pid _ first_cpu _ < "$work/first.$node"
-  read -r early _ <<< "$(first_and_last "$node" 4)"
-  now=$(on "$node" 'date +%s')
+  wait_until 3600 "$node answers" take_sample "$node"
+  IFS=, read -r now pid memory cpu restarts _ < "$work/last.$node"
+  IFS=, read -r first_time first_pid _ first_cpu _ < "$work/first.$node"
+  read -r count gap early warnings <<< "$(summarize "$node")"
 
   if [ "$pid" != "$first_pid" ]; then
     problems="$problems, $name: Proreus was restarted"
   fi
   [ "$warnings" -eq 0 ] || problems="$problems, $name: $warnings warnings"
   [ $((memory - early)) -le "$GROWTH_LIMIT_KB" ] || problems="$problems, $name: more memory"
-  if rotated "$node" "$(cat "$work/expiry.$node")" > "$work/rotated"; then
-    minutes=$((($(cat "$work/rotated") - $(cat "$work/started.$node")) / 60))
+  [ "$gap" -le $((duration / 20)) ] || problems="$problems, $name: no sample for $gap seconds"
+  if [ -e "$work/rotated.$node" ]; then
+    minutes=$((($(cat "$work/rotated.$node") - $(cat "$work/started.$node")) / 60))
     rotation="After $minutes minutes"
     [ "$now" -gt "$(cat "$work/expiry.$node")" ] ||
       problems="$problems, $name: the replaced certificate has not expired yet"
   else
     rotation=No
-    problems="$problems, $name: $(cat "$work/rotated")"
+    problems="$problems, $name: the certificate was not rotated, or Proreus did not use the new one"
   fi
-  result "| $name | $early kB | $memory kB | $(((cpu - first_cpu) * 3600 / duration)) ms | $restarts | $warnings | $rotation |"
+  result "| $name | $early kB | $memory kB | $(((cpu - first_cpu) * 3600 / (now - first_time))) ms | $restarts | $warnings | $rotation | $count, $gap s |"
   if [ "$warnings" -gt 0 ]; then
     # shellcheck disable=SC2016
     on "$node" 'journalctl --unit proreus --priority warning --since "@$1" --quiet' \
@@ -201,6 +221,5 @@ for node in $(nodes); do
 done
 [ -z "$problems" ] || fail "${problems#, }"
 
-for node in $(nodes); do wait_until 60 "$node uses Proreus" uses_proreus "$node"; done
-wait_until "$RECOVERY_LIMIT" "all nodes are Ready" all_ready "$first_cp"
+all_use_proreus
 passed=yes

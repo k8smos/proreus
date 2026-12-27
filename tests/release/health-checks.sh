@@ -28,7 +28,8 @@ here=$(dirname "$0")
 CPU_LIMIT=100
 # The default interval of the health checks, with which the processes run.
 INTERVAL=5
-UNIT="proreus-health-checks"
+# Different in every run, so that the log only contains this one.
+UNIT="proreus-health-checks-$$"
 DIRECTORY=/run/$UNIT
 
 processes=100 window=60 worker=''

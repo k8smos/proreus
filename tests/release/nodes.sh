@@ -32,7 +32,7 @@ FAILURE_DURATION=90
 PATCHES=/etc/kubernetes/patches
 PATCH="$here/../../deploy/kubeadm-patches/kubeproxydaemonset+strategic.json"
 
-power_off='' power_on='' target='' off=''
+power_off='' power_on='' target='' powerless=''
 
 own_option() {
   case $1 in
@@ -44,7 +44,7 @@ own_option() {
 }
 
 cleanup() {
-  [ -z "$off" ] || $power_on "$off" || log "$off is still without power"
+  [ -z "$powerless" ] || $power_on "$powerless" || log "$powerless is still without power"
 }
 
 boot_id() { on "$1" 'cat /proc/sys/kernel/random/boot_id'; }
@@ -58,7 +58,7 @@ rebooted() {
 }
 
 # Proreus has not been started again by systemd since the node booted.
-never_failed() {
+assert_never_failed() {
   local restarts
   restarts=$(on "$1" 'systemctl show --property NRestarts --value proreus')
   [ "$restarts" -eq 0 ] || fail "Proreus on $1 was restarted $restarts times"
@@ -66,11 +66,8 @@ never_failed() {
 
 wait_for_recovery() {
   local node
-  wait_until "$RECOVERY_LIMIT" "all nodes are Ready" all_ready "$first_cp"
-  for node in $(nodes); do
-    wait_until "$RECOVERY_LIMIT" "$node uses Proreus" uses_proreus "$node"
-    never_failed "$node"
-  done
+  all_use_proreus
+  for node in $(nodes); do assert_never_failed "$node"; done
 }
 
 reboot_nodes() {
@@ -93,30 +90,54 @@ not_connected() {
   on "$1" '! ss -Htnp state established dst "$1" | grep "\"proreus\""' "$2"
 }
 
-address() {
+node_ip() {
   kubectl_on "$first_cp" "get node $(node_name "$1") \
     --output jsonpath='{.status.addresses[?(@.type==\"InternalIP\")].address}'"
+}
+
+# Looks twice, because health checks have a connection for a moment.
+is_connected() {
+  # shellcheck disable=SC2016
+  on "$1" 'for _ in 1 2; do
+      sleep 1
+      ss -Htnp state established dst "$1" | grep --quiet "\"proreus\""
+    done' "$2"
+}
+
+# Without a connection to the CP node, its loss would prove nothing. Only a worker
+# has one, and the balance is statistical, so it may need several starts.
+connect() {
+  local start
+  start=$(date +%s)
+  until is_connected "$1" "$2"; do
+    [ $(($(date +%s) - start)) -lt "$RECOVERY_LIMIT" ] || fail "$1 does not connect to $2"
+    on "$1" 'systemctl restart proreus'
+    wait_until "$RECOVERY_LIMIT" "$1 uses Proreus" uses_proreus "$1"
+    # Until it has the list of API servers, it only knows its seeds.
+    sleep 10
+  done
 }
 
 # cut_power NODE OBSERVER: the other nodes must not notice.
 cut_power() {
   local lost=$1 observer=$2 address boot start node
-  address=$(address "$lost")
+  address=$(node_ip "$lost")
   boot=$(boot_id "$lost")
+  ! is_cp "$lost" || connect "$worker" "$address"
   readiness "$observer" | grep -v "^$(node_name "$lost") " > "$work/before"
   start=$(date +%s)
-  off=$lost
+  powerless=$lost
   $power_off "$lost"
   if is_cp "$lost"; then
     for node in $(nodes); do
       [ "$node" = "$lost" ] ||
-        wait_until "$CUT_LIMIT" "$node has no connection to $lost" not_connected "$node" "$address"
+        wait_until $((CUT_LIMIT - ($(date +%s) - start))) "$node has no connection to $lost" not_connected "$node" "$address"
     done
     cut=$(($(date +%s) - start))
   fi
   while [ $(($(date +%s) - start)) -lt "$FAILURE_DURATION" ]; do sleep 1; done
   readiness "$observer" > "$work/now"
-  grep "^$(node_name "$lost") " "$work/now" | grep -qv ' True ' ||
+  ! grep -q "^$(node_name "$lost") True " "$work/now" ||
     fail "$lost is still Ready, so its power was not cut"
   grep -v "^$(node_name "$lost") " "$work/now" | diff "$work/before" - >&2 ||
     fail "other nodes were not Ready while $lost was without power"
@@ -124,13 +145,13 @@ cut_power() {
     [ "$node" = "$lost" ] || wait_until 30 "$node uses Proreus" uses_proreus "$node"
   done
   $power_on "$lost"
-  off=''
+  powerless=''
   wait_until "$RECOVERY_LIMIT" "$lost starts" rebooted "$lost" "$boot"
   wait_for_recovery
 }
 
-# The addresses that the node clients use. A worker only has the first file.
-servers() {
+# A worker only has the first file.
+client_addresses() {
   on "$1" 'cd /etc/kubernetes
     grep --no-messages server: kubelet.conf controller-manager.conf scheduler.conf || [ $? -eq 2 ]'
 }
@@ -184,7 +205,7 @@ upgrade() {
   local node command
   for node in $(nodes); do
     log "upgrading $node"
-    servers "$node" > "$work/servers"
+    client_addresses "$node" > "$work/addresses"
     install_packages "$node" kubeadm
     if [ "$node" = "$first_cp" ]; then
       command="apply --yes v$target --patches $PATCHES"
@@ -202,7 +223,7 @@ END"
     install_packages "$node" kubelet kubectl
     on "$node" 'systemctl daemon-reload; systemctl restart kubelet'
     wait_until "$RECOVERY_LIMIT" "$node runs $target" has_version "$node"
-    servers "$node" | diff "$work/servers" - >&2 || fail "the takeover on $node was undone"
+    client_addresses "$node" | diff "$work/addresses" - >&2 || fail "the takeover on $node was undone"
   done
   wait_for_recovery
   kubectl_on "$first_cp" 'rollout status --timeout=5m --request-timeout=0 \
@@ -223,17 +244,18 @@ check_denials() {
       # Fails if there is no log, which would prove nothing.
       cat /var/log/audit/audit.log* | grep "avc: *denied" |
         sed "s/.*audit(\([0-9]*\).*/\1 &/" | awk -v start="$1" "\$1 >= start" || true
-      test -s /var/log/audit/audit.log' "$started" > "$work/denials"
+      test -s /var/log/audit/audit.log' "$(cat "$work/started.$node")" > "$work/denials"
     [ ! -s "$work/denials" ] || fail "SELinux denials on $node: $(cat "$work/denials")"
   done
 }
 
 parse "$@"
 [ -n "$power_off" ] && [ -n "$power_on" ] && [ -n "$target" ] || usage 2 >&2
-[ "$(count $cps)" -ge 3 ] || fail "etcd only survives the loss of a CP node with 3 of them"
 open_cluster
+[ "$(count $cps)" -ge 3 ] || fail "etcd only survives the loss of a CP node with 3 of them"
 [ "$kubernetes" != "$target" ] || fail "the cluster already runs Kubernetes $target"
-started=$(on "$first_cp" 'date +%s')
+# The clocks of the machines may differ.
+for node in $(nodes); do on "$node" 'date +%s' > "$work/started.$node"; done
 worker=$(nth 1 $workers)
 second_cp=$(nth 2 $cps)
 
@@ -254,7 +276,7 @@ result "| All nodes rebooted at once | All node clients use Proreus again, $(($(
 
 log "cutting the power of $first_cp"
 cut_power "$first_cp" "$second_cp"
-result "| Power of a CP node cut for $FAILURE_DURATION seconds | No connection to it is left on any other node after $cut seconds. The others stay \`Ready\`, and it recovers |"
+result "| Power of a CP node cut for $FAILURE_DURATION seconds | A worker was connected to it. After $cut seconds, no other node has a connection to it. The others stay \`Ready\`, and it recovers |"
 
 log "cutting the power of $worker"
 cut_power "$worker" "$first_cp"

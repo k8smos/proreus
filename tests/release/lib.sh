@@ -5,10 +5,14 @@
 #
 # The machines are the nodes of an existing kubeadm cluster with Proreus. They are
 # only reached through SSH, as a user that is root or may use sudo without a password.
+# The API servers and Proreus listen on their default ports.
+
+# Otherwise a machine that does not answer could look like one without any load.
+set -o pipefail
 
 LOCAL_ENDPOINT=127.0.0.1:6543
 LOCAL_API_SERVER="--server=https://127.0.0.1:6443 --tls-server-name=kubernetes"
-# For everything that has no limit in the design, such as the start of a CP node.
+# For everything that has no limit in the design, such as the boot of a machine.
 RECOVERY_LIMIT=300
 
 cps='' workers='' output='' ssh_config=''
@@ -35,6 +39,10 @@ parse() {
     shift 2
   done
   [ -n "$cps" ] && [ -n "$workers" ] && [ -n "$output" ] || usage 2 >&2
+}
+
+# From here on, the check ends with a result.
+begin() {
   # The results are written step by step, and only complete with the last line.
   : > "$output"
   work=$(mktemp -d)
@@ -54,6 +62,8 @@ finish() {
     exit 0
   fi
   printf '\n**Failed**, so these results are incomplete.\n' >> "$output"
+  [ ! -e "$work.reason" ] || { result; cat "$work.reason" >> "$output"; }
+  rm -f "$work.reason"
   log "FAILED, incomplete results in $output"
   exit 1
 }
@@ -62,7 +72,7 @@ finish() {
 cleanup() { :; }
 
 log() { echo "$(date +%H:%M:%S) $*" >&2; }
-fail() { log "error: $*"; exit 1; }
+fail() { log "error: $*"; echo "$*" > "$work.reason"; exit 1; }
 result() { printf '%s\n' "$*" >> "$output"; }
 
 nodes() { echo "$cps $workers"; }
@@ -107,7 +117,7 @@ readiness() {
 {.status.conditions[?(@.type==\"Ready\")].lastTransitionTime}{\"\\n\"}{end}'"
 }
 
-# all_ready CP_NODE: every node of the cluster is Ready.
+# all_ready CP_NODE
 all_ready() {
   readiness "$1" > "$work/ready" || return 1
   cat "$work/ready"
@@ -126,13 +136,13 @@ uses_proreus() {
   ! is_cp "$1" || clients="$clients kube-scheduler kube-controller"
   # shellcheck disable=SC2016
   on "$1" '
-    endpoint=$1
+    local_endpoint=$1
     shift
     connections=$(ss -Htnp state established)
     for client; do
       addresses=$(echo "$connections" | grep "\"$client\"" | awk "{print \$4}" |
         grep -E ":(6443|6543)$" | sort -u || true)
-      if [ "$addresses" != "$endpoint" ]; then
+      if [ "$addresses" != "$local_endpoint" ]; then
         echo "$client uses:" $addresses
         exit 1
       fi
@@ -141,9 +151,18 @@ uses_proreus() {
 
 # Lists of nodes are split into words on purpose, here and in the checks.
 # shellcheck disable=SC2086
+all_use_proreus() {
+  local node
+  wait_until "$RECOVERY_LIMIT" "all nodes are Ready" all_ready "$first_cp"
+  for node in $(nodes); do
+    wait_until "$RECOVERY_LIMIT" "$node uses Proreus" uses_proreus "$node"
+  done
+}
+
 # Checks the machines, and learns their names in the cluster.
 open_cluster() {
   local node
+  begin
   : > "$work/systems"
   for node in $(nodes); do
     # shellcheck disable=SC2016
