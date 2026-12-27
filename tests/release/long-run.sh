@@ -174,9 +174,10 @@ log "taking samples for $duration seconds"
 while [ $(($(date +%s) - started)) -lt "$duration" ]; do
   for node in $(nodes); do
     take_sample "$node" 2> "$work/reason" || log "no sample of $node: $(cat "$work/reason")"
-    # Now, because the journal may not keep it until the end.
+    # Now, because the journal may not keep it until the end. The output is a value
+    # for later, so messages of SSH must not get into it.
     if [ ! -e "$work/rotated.$node" ] &&
-      rotated "$node" "$(cat "$work/expiry.$node")" > "$work/rotation" 2>&1; then
+      rotated "$node" "$(cat "$work/expiry.$node")" > "$work/rotation" 2> "$work/reason"; then
       mv "$work/rotation" "$work/rotated.$node"
       log "the certificate on $node was rotated"
     fi

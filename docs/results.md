@@ -180,10 +180,10 @@ Not tested: x86_64, the download from GitHub, and Fedora with SELinux for contai
 
 | Node | Memory after a tenth of the run | At the end | CPU per hour | Restarts | Warnings | Certificate rotated | Samples, longest gap |
 |---|---|---|---|---|---|---|---|
-| cp1 | 7272 kB | 7264 kB | 3924 ms | 0 | 0 | After 6 minutes | 115, 17 s |
-| cp2 | 7136 kB | 7168 kB | 2809 ms | 0 | 0 | After 8 minutes | 115, 17 s |
-| cp3 | 7172 kB | 7164 kB | 3189 ms | 0 | 0 | After 6 minutes | 115, 17 s |
-| worker1 | 6832 kB | 6848 kB | 2511 ms | 0 | 0 | After 5 minutes | 115, 17 s |
+| cp1 | 7208 kB | 7236 kB | 4594 ms | 0 | 0 | After 7 minutes | 116, 17 s |
+| cp2 | 7140 kB | 7152 kB | 3339 ms | 0 | 0 | After 7 minutes | 116, 17 s |
+| cp3 | 6840 kB | 7112 kB | 3260 ms | 0 | 0 | After 6 minutes | 116, 17 s |
+| worker1 | 6816 kB | 6840 kB | 2625 ms | 0 | 0 | After 6 minutes | 116, 17 s |
 
 `health-checks.sh` passed on Debian. 100 processes on the worker, each with the default interval of 5 seconds, checked every API server, and used 6.8 MB of memory each (median). "Without them", only the 4 nodes and the probes of kubelet send such requests. Each value was measured for 60 seconds:
 

@@ -95,8 +95,8 @@ Use [Conventional Commits](https://www.conventionalcommits.org/), for example `f
 ## Releases
 
 1. Set the version in `Cargo.toml`, in the download commands in `docs` and in the `examples`, together with `Cargo.lock`, and merge it.
-2. Run the [checks on real machines](#checks-on-real-machines) with the binary that CI built for this commit, and add their results to [docs/results.md](docs/results.md).
-3. Tag that commit on `main` with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
+2. Run the [checks on real machines](#checks-on-real-machines) with the binary that CI built for this commit, and merge their results into [docs/results.md](docs/results.md).
+3. Tag the commit from step 1 with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
 
 ### Checks on real machines
 
