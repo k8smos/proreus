@@ -35,6 +35,16 @@ With kubeadm 1.37 or later and the patch on this node, kubeadm can repair it as 
 kubeadm upgrade node phase addon kube-proxy --patches /etc/kubernetes/patches
 ```
 
+## Notice a reset
+
+If you forget this, every control plane node logs a warning 5 to 10 minutes after the reset:
+
+```bash
+journalctl --unit proreus --priority warning | grep 'enable kube-proxy'
+```
+
+If you collect the [metrics](../reference/metrics.md), `proreus_takeover_in_place{node_client="kube-proxy"}` changes to 0 on every control plane node. Within 5 minutes after the repair, it is 1 again. Workers do not report this.
+
 ## Other components
 
 With Cilium instead of kube-proxy, nothing else is needed.

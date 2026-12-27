@@ -132,6 +132,40 @@ pub fn is_news(previous: Option<TakeoverState>, current: TakeoverState) -> bool 
     current != previous.unwrap_or(TakeoverState::InPlace)
 }
 
+/// What one check sees of the switch of kube-proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeenSwitch {
+    /// Also while `enable` or `disable` is still running.
+    NotComplete,
+    InPlace,
+    Reset,
+}
+
+/// What the checks have seen of the switch of kube-proxy so far.
+#[derive(Default)]
+pub struct SwitchHistory {
+    state: Option<TakeoverState>,
+    /// Whether the last check that could tell saw a reset.
+    seen_reset: bool,
+}
+
+impl SwitchHistory {
+    /// Returns the state to report, if there is one. `seen` is `None` if the check
+    /// could not tell, which changes nothing. A reset only counts if it is seen twice
+    /// in a row, so that a rolling restart is not mistaken for one.
+    pub fn update(&mut self, seen: Option<SeenSwitch>) -> Option<TakeoverState> {
+        let Some(seen) = seen else { return self.state };
+        match seen {
+            SeenSwitch::NotComplete => self.state = None,
+            SeenSwitch::InPlace => self.state = Some(TakeoverState::InPlace),
+            SeenSwitch::Reset if self.seen_reset => self.state = Some(TakeoverState::Bypassed),
+            SeenSwitch::Reset => {}
+        }
+        self.seen_reset = seen == SeenSwitch::Reset;
+        self.state
+    }
+}
+
 /// How long each connection of a node client has been open.
 #[derive(Default)]
 pub struct OpenConnections {
@@ -280,6 +314,67 @@ mod tests {
         ] {
             let news = is_news(previous, current);
             assert_eq!(news, expected, "{previous:?} to {current:?}");
+        }
+    }
+
+    #[test]
+    fn only_two_resets_in_a_row_count() {
+        use SeenSwitch::{InPlace, NotComplete, Reset};
+        const IN_PLACE: Option<TakeoverState> = Some(TakeoverState::InPlace);
+        const BYPASSED: Option<TakeoverState> = Some(TakeoverState::Bypassed);
+
+        // Each check, and the state after it.
+        for (case, checks) in [
+            (
+                "reset and repaired",
+                vec![
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Reset), IN_PLACE),
+                    (Some(Reset), BYPASSED),
+                    (Some(Reset), BYPASSED),
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Reset), IN_PLACE),
+                ],
+            ),
+            (
+                "already reset at the start",
+                vec![(Some(Reset), None), (Some(Reset), BYPASSED)],
+            ),
+            (
+                "never twice in a row",
+                vec![
+                    (Some(Reset), None),
+                    (Some(InPlace), IN_PLACE),
+                    (Some(Reset), IN_PLACE),
+                    (Some(NotComplete), None),
+                    (Some(Reset), None),
+                ],
+            ),
+            (
+                "switched back after a reset",
+                vec![
+                    (Some(Reset), None),
+                    (Some(Reset), BYPASSED),
+                    (Some(NotComplete), None),
+                ],
+            ),
+            (
+                "a check that cannot tell changes nothing",
+                vec![
+                    (None, None),
+                    (Some(InPlace), IN_PLACE),
+                    (None, IN_PLACE),
+                    (Some(Reset), IN_PLACE),
+                    (None, IN_PLACE),
+                    (Some(Reset), BYPASSED),
+                    (None, BYPASSED),
+                ],
+            ),
+        ] {
+            let mut history = SwitchHistory::default();
+            for (number, (seen, expected)) in checks.into_iter().enumerate() {
+                assert_eq!(history.update(seen), expected, "{case}: check {number}");
+            }
         }
     }
 

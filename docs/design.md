@@ -74,6 +74,7 @@ The path of a kubeconfig sets the identity. Both options use the same code:
 - Certificate files must be loaded again when they change. `kube-rs` does not do this (according to the source code), so the client is rebuilt.
 - Both options need RBAC that allows list and watch on the `kubernetes` EndpointSlice in the `default` namespace only. kubelet does not have this permission by default. `proreus install` adds it for all nodes when it runs on a CP node, see [Installing and removing](#installing-and-removing).
 - While kube-proxy is switched, all nodes may also read the ConfigMap that Proreus creates for it, see [kube-proxy](#kube-proxy). It contains no secrets.
+- The [check for a reset](#noticing-a-reset) always uses `kubelet.conf`, because it needs kubelet's permission to read the Pods of its own node.
 - Issuing a dedicated certificate automatically is left for later: a worker would need a certificate signing request, its approval and its own renewal. As long as Proreus runs as root, it would also protect little, because root can read kubelet's certificate anyway, also in the [sandbox](#sandbox).
 - Until the credentials and RBAC are in place, forwarding goes on with the seeds or the saved list.
 
@@ -218,6 +219,8 @@ Joining again or a new kubelet bootstrap can undo the takeover at any time. So P
 - The interval is not a setting, because no other value would help more.
 
 An `install` that changes these files also logs the warnings, because the service starts before the takeover. The next check, up to 5 minutes later, reports that the takeover is in place.
+
+On CP nodes, the same check also finds out whether something has reset kube-proxy, see [Noticing a reset](#noticing-a-reset).
 
 ## Joining
 
@@ -381,6 +384,18 @@ The annotation means that the switch was completed. If the DaemonSet does not us
 
 `kubeadm upgrade` writes the DaemonSet again, on the CP node that is upgraded last. From Kubernetes 1.37 on, it can apply the same patch with `--patches`, which keeps the switch. kubeadm does not remember the directory, so the patch must be on every CP node and used at every upgrade. Otherwise kube-proxy is reset, and `enable` has to be run again.
 
+#### Noticing a reset
+
+After a reset, kube-proxy still works, but bypasses Proreus. So that somebody notices, every CP node looks for a reset at startup and then every 5 minutes. A node counts as a CP node if it has a `controller-manager.conf`. Workers send no requests for this, because all nodes share the switch. The check uses kubelet's credentials, goes through the local endpoint, and only reads:
+
+1. The ConfigMap `proreus-kube-proxy`. If it does not exist, or does not have the annotation `proreus/switched`, kube-proxy is not switched, or not completely, and the check ends here.
+2. The name of this node, and its kube-proxy Pod. Pods that are terminating are ignored. If the Pod does not use the ConfigMap, kube-proxy was reset.
+
+- A reset is only reported when two checks in a row see it, so that a rolling restart causes no warning. The warning therefore usually comes 5 to 10 minutes after the reset.
+- Each CP node logs one warning, which names the command to repeat, and one info message when kube-proxy uses Proreus again. The [metric](#observability) changes at the same time.
+- Any other answer, also 403, and a missing Pod mean that the state is unknown. An API server that just started can answer 403 for a moment, and between two Pods there is none. Then nothing changes: the previous state is kept, and a reset that was seen once still counts as the first of two. The reason is only logged at the level `debug`.
+- `disable` deletes the Role as well, so kubelet usually gets 403 afterwards, not 404. The metric then keeps its last value until Proreus restarts. There is no new warning.
+
 #### When `uninstall` and `restore` refuse
 
 They refuse while one of these ConfigMaps points at the local endpoint of this node:
@@ -409,11 +424,11 @@ Prometheus metrics are off by default. With `metrics_listen = "127.0.0.1:6544"`,
 | `proreus_backend_connect_failures_total{backend}` | Failed attempts to connect to it |
 | `proreus_rejected_connections_total` | Connections closed because no backend was reachable |
 | `proreus_backend_list_received_timestamp_seconds` | When the cluster last sent the backend list, 0 if it has not since the start. It only sends the list when it changes or when the watch starts again |
-| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist |
+| `proreus_takeover_in_place{node_client}` | 1 if the kubeconfig of the node client pointed at the local endpoint at the last check, otherwise 0. Missing if the file does not exist. For `kube-proxy`, only on CP nodes: 0 after a [reset](#noticing-a-reset), and missing if it was never switched |
 
 - The address can be one that other machines reach, so that Prometheus can collect the metrics without an agent on the node. There is no TLS and no login, and the metrics show the addresses of the API servers, so limit who may connect with a firewall.
 - Metrics must never affect forwarding: requests are answered one at a time, and when the address is not usable, Proreus logs a warning and tries again every 10 seconds.
 - The metrics for each backend only cover the backend list. When every listed backend is unhealthy but connections are not rejected, a removed backend may be in use.
 - The format is written without a library, because there are only a few plain numbers. Histograms, such as for latency, would be a reason to use one.
 
-A takeover that is no longer in place is also logged as a warning, see [Takeover](#takeover).
+A takeover that is no longer in place, or a reset of kube-proxy, is also logged as a warning, see [Takeover](#takeover).

@@ -50,6 +50,13 @@ const RECORDS: &str = "/etc/proreus/original";
 const USE_API: &str = "curl --silent --max-time 2 --insecure https://127.0.0.1:6543/readyz";
 const WATCHDOG_TIMEOUTS: &str = "journalctl --sync; \
     journalctl --unit proreus | grep --count 'Watchdog timeout'";
+const RESET_WARNINGS: &str = "journalctl --sync; journalctl --unit proreus --priority warning \
+    | grep --count 'proreus enable kube-proxy'";
+const KUBE_PROXY_METRIC: &str = "curl --silent http://127.0.0.1:6544/metrics \
+    | grep '^proreus_takeover_in_place{node_client=\"kube-proxy\"}' | cut -d ' ' -f 2";
+/// The service looks for a reset when it starts and then every 5 minutes, and needs to
+/// see it twice in a row. One more check may fail while the API server is busy.
+const RESET_LIMIT: Duration = Duration::from_secs(11 * 60);
 const READY_NODES: &str = "kubectl get nodes --no-headers | grep --count ' Ready '";
 
 /// Makes a kubeconfig impossible to replace: nothing can be renamed over a mount.
@@ -141,7 +148,11 @@ impl Cluster {
     }
 
     fn wait_for(&self, node: &str, script: &str, expected: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        self.wait_up_to(Duration::from_secs(60), node, script, expected);
+    }
+
+    fn wait_up_to(&self, limit: Duration, node: &str, script: &str, expected: &str) {
+        let deadline = Instant::now() + limit;
         loop {
             let output = self.try_run(node, script);
             if str::from_utf8(&output.stdout).unwrap().trim() == expected {
@@ -600,6 +611,7 @@ impl Cluster {
         self.wait_for_kube_proxy_at(&original.address);
         assert_eq!(run(SWITCHED_MARK), "true");
         self.check_refused_while_switched();
+        self.check_reset_warning();
         self.upgrade_kube_proxy(WITH_PATCH);
         self.assert_switched(original);
 
@@ -614,6 +626,23 @@ impl Cluster {
         assert_ne!(run(KUBE_PROXY_GENERATION), generation);
         self.edit_kube_proxy_config("s/ # changed//");
         self.assert_switched(original);
+    }
+
+    /// Only the CP node warns about a reset, and only once.
+    fn check_reset_warning(&self) {
+        for node in NODES {
+            // Neither the switch nor its rollouts were mistaken for a reset.
+            self.wait_for(node, RESET_WARNINGS, "0");
+            self.run(
+                node,
+                "echo 'metrics_listen = \"127.0.0.1:6544\"' >> /etc/proreus/config.toml
+                systemctl restart proreus",
+            );
+        }
+        self.wait_up_to(RESET_LIMIT, CONTROL_PLANE, RESET_WARNINGS, "1");
+        self.wait_for(CONTROL_PLANE, KUBE_PROXY_METRIC, "0");
+        self.wait_for(WORKER, RESET_WARNINGS, "0");
+        self.wait_for(WORKER, KUBE_PROXY_METRIC, "");
     }
 
     fn check_interrupted_disable(&self, original: &OriginalKubeProxy) {

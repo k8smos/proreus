@@ -56,6 +56,12 @@ pub async fn user_name(path: &Path, address: &Address) -> Result<String> {
         .context("the API server did not recognize the client certificate")
 }
 
+/// The node that a user name from `user_name` belongs to.
+pub fn node_of(user: &str) -> Result<&str> {
+    let name = user.strip_prefix("system:node:");
+    name.with_context(|| format!("{user} is not a node"))
+}
+
 /// The address in `cluster-info`, which kubeadm only lets anonymous users read.
 pub async fn cluster_endpoint(local: &Address) -> Result<Address> {
     let mut config = config(&NodeClient::Kubelet.kubeconfig(), local).await?;
