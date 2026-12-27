@@ -313,7 +313,7 @@ Without seeds, `install` uses the original address in `kubelet.conf` (the cluste
 `install` is only a convenience. With the binary, the configuration file and the systemd service in place, Proreus must simply work. [deploy/proreus.service](../deploy/proreus.service) is an example service, including the [sandbox](#sandbox). This does not include the permissions: apply `deploy/rbac.yaml` once per cluster. After joining, `proreus takeover` does the rest. It only needs a running Proreus and `/etc/proreus/config.toml`, and never changes the service or the permissions. A node that joined with a [discovery file](#optional-workers-join-with-a-discovery-file) needs it too, for the annotation. This covers:
 
 - **Ignition / cloud-init**: write the files and enable the service at boot. Join the cluster after Proreus has started, and only once: with Ignition, a service does this, which is skipped when `kubelet.conf` already exists; cloud-init runs its commands only at the first boot. See the [examples](how-to/provision.md).
-- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), and run `proreus takeover` in `postKubeadmCommands`.
+- **Cluster API**: workers and CP nodes already have separate configurations. Deploy Proreus with `files` in `KubeadmConfigTemplate` (workers) and `KubeadmControlPlane` (CP nodes), start it in `preKubeadmCommands`, and run `proreus takeover` in `postKubeadmCommands`. See the [example](how-to/cluster-api.md).
 - **Images** (such as ParticleOS): include Proreus at build time.
 
 ### Supported operating systems
@@ -355,7 +355,7 @@ kube-proxy and Cilium share one configuration across the cluster, so they can on
 
 `proreus disable kube-proxy` restores the original address in the same way. Both can be run again after an interruption.
 
-kubeadm has no setting for this address. It always writes `controlPlaneEndpoint` into the ConfigMap, also during `kubeadm upgrade`, so run `enable` again [after every upgrade](results.md#on-virtual-machines). Its patches for kube-proxy (from 1.37) only change the DaemonSet.
+kubeadm has no setting for this address. It always writes `controlPlaneEndpoint` into the ConfigMap, also during `kubeadm upgrade`, so run `enable` again [after every upgrade](results.md#on-virtual-machines). Cluster API does not run `kubeadm upgrade`, and [keeps the address](results.md#cluster-api). Its patches for kube-proxy (from 1.37) only change the DaemonSet.
 
 ### Cilium
 

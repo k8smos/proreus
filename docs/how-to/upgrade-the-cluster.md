@@ -8,6 +8,8 @@ Only kube-proxy needs another step, because `kubeadm upgrade` resets its address
 proreus enable kube-proxy
 ```
 
+With [Cluster API](cluster-api.md#upgrade-kubernetes), this step is not needed, because Cluster API does not run `kubeadm upgrade`.
+
 With Cilium instead of kube-proxy, nothing else is needed.
 
 On Flatcar, updates of the operating system do not affect proreus, as long as its binary is in `/opt/bin`.

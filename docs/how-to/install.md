@@ -63,7 +63,7 @@ It does not protect secrets. A compromised proxy can still read kubelet's creden
 
 ## Deploy without `install`
 
-You can also deploy proreus with your own tools, such as Ignition, cloud-init or Cluster API. For the first two, there are [tested examples](provision.md). The steps are:
+You can also deploy proreus with your own tools, such as Ignition, cloud-init or Cluster API. There are tested examples for [Ignition and cloud-init](provision.md), and for [Cluster API](cluster-api.md). The steps are:
 
 1. On every node, put the binary, `/etc/proreus/config.toml` and the [service file](../../deploy/proreus.service) in place, then enable and start the service.
 2. Once per cluster, apply [deploy/rbac.yaml](../../deploy/rbac.yaml).

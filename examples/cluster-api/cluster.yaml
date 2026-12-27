@@ -1,0 +1,266 @@
+# Creates a cluster with Cluster API, whose nodes use Proreus from the start.
+# docs/how-to/cluster-api.md explains what to change.
+#
+# Tested on arm64 with Proreus 288e384, Cluster API 1.15.1 with its Docker provider,
+# and Kubernetes 1.36.4 and 1.37.0.
+
+# The infrastructure is for the Docker provider, which is only meant for tests.
+# Replace it with that of your provider.
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: prod
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: [10.244.0.0/16]
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: prod-control-plane
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: DevCluster
+    name: prod
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevCluster
+metadata:
+  name: prod
+spec:
+  backend:
+    docker: {}
+---
+# CP nodes
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: prod-control-plane
+spec:
+  replicas: 3
+  version: v1.37.0
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: DevMachineTemplate
+        name: prod-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        # Only needed by clients that cannot verify another name, such as Cilium.
+        certSANs: [127.0.0.1, localhost]
+    files:
+      # Proreus
+      - path: /usr/local/sbin/install-proreus
+        permissions: "0755"
+        content: |
+          #!/bin/sh
+          # Usage: install-proreus VERSION SHA256
+          set -eu
+          name=proreus-$1-x86_64-unknown-linux-musl
+          cd /root
+          curl -fsSLO "https://github.com/k8smos/proreus/releases/download/$1/$name.tar.gz"
+          echo "$2  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          install -m 755 "$name/proreus" /usr/local/bin/proreus
+
+          # The seed is the cluster endpoint, which is in the configuration that
+          # Cluster API writes for kubeadm init or kubeadm join.
+          endpoint=$(sed -nE 's/^ *(controlPlaneEndpoint|apiServerEndpoint): *//p' /run/kubeadm/*.yaml)
+          test -n "$endpoint"
+          mkdir -p /etc/proreus
+          echo "seeds = [\"$endpoint\"]" > /etc/proreus/config.toml
+
+          systemctl daemon-reload
+          systemctl enable --now proreus
+      # The same as deploy/proreus.service.
+      - path: /etc/systemd/system/proreus.service
+        content: |
+          [Unit]
+          Description=Node-local proxy for the Kubernetes API servers
+          Wants=network-online.target
+          # containerd creates its directories, which are hidden below.
+          After=network-online.target containerd.service
+          Before=kubelet.service
+          # Never give up, see docs/design.md.
+          StartLimitIntervalSec=0
+
+          [Service]
+          ExecStart=/usr/local/bin/proreus
+          StateDirectory=proreus
+          Restart=always
+          RestartSec=1
+          WatchdogSec=30
+          WatchdogSignal=SIGKILL
+          LimitCORE=0
+          LimitNOFILE=65536
+
+          # The sandbox, see docs/design.md. Only use options that exist in systemd 249.
+          CapabilityBoundingSet=
+          NoNewPrivileges=yes
+          ReadOnlyPaths=/
+          PrivateDevices=yes
+          InaccessiblePaths=-/dev/hugepages -/dev/mqueue -/dev/pts -/dev/shm
+          InaccessiblePaths=-/run/containerd -/run/user -/var/lib/containerd
+          InaccessiblePaths=-/var/lib/kubelet/plugins -/var/lib/kubelet/pods
+          RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+          SystemCallArchitectures=native
+          SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+          SystemCallErrorNumber=EPERM
+
+          [Install]
+          WantedBy=multi-user.target
+      # The same as deploy/rbac.yaml.
+      - path: /etc/proreus/rbac.yaml
+        content: |
+          # Lets every node read the list of API servers, and nothing else.
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: proreus
+            namespace: default
+          rules:
+            - apiGroups: [discovery.k8s.io]
+              resources: [endpointslices]
+              resourceNames: [kubernetes]
+              verbs: [list, watch]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: proreus
+            namespace: default
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: proreus
+          subjects:
+            - apiGroup: rbac.authorization.k8s.io
+              kind: Group
+              name: system:nodes
+    # Proreus first. Without it, the node must not join.
+    preKubeadmCommands:
+      - install-proreus v0.1.0-rc.2 PROREUS_SHA256 || exit 1
+    # Then the permissions, which are the same for the whole cluster, and the takeover.
+    postKubeadmCommands:
+      - kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /etc/proreus/rbac.yaml || exit 1
+      - proreus takeover
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevMachineTemplate
+metadata:
+  name: prod-control-plane
+spec:
+  template:
+    spec:
+      backend:
+        docker: {}
+---
+# Workers
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: prod-workers
+spec:
+  clusterName: prod
+  replicas: 1
+  template:
+    spec:
+      clusterName: prod
+      version: v1.37.0
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          # Every change needs a new name, see the guide.
+          name: prod-workers-1
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: DevMachineTemplate
+        name: prod-workers
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: prod-workers-1
+spec:
+  template:
+    spec:
+      files:
+        # Proreus
+        - path: /usr/local/sbin/install-proreus
+          permissions: "0755"
+          content: |
+            #!/bin/sh
+            # Usage: install-proreus VERSION SHA256
+            set -eu
+            name=proreus-$1-x86_64-unknown-linux-musl
+            cd /root
+            curl -fsSLO "https://github.com/k8smos/proreus/releases/download/$1/$name.tar.gz"
+            echo "$2  $name.tar.gz" | sha256sum --check
+            tar -xzf "$name.tar.gz"
+            install -m 755 "$name/proreus" /usr/local/bin/proreus
+
+            # The seed is the cluster endpoint, which is in the configuration that
+            # Cluster API writes for kubeadm init or kubeadm join.
+            endpoint=$(sed -nE 's/^ *(controlPlaneEndpoint|apiServerEndpoint): *//p' /run/kubeadm/*.yaml)
+            test -n "$endpoint"
+            mkdir -p /etc/proreus
+            echo "seeds = [\"$endpoint\"]" > /etc/proreus/config.toml
+
+            systemctl daemon-reload
+            systemctl enable --now proreus
+        # The same as deploy/proreus.service.
+        - path: /etc/systemd/system/proreus.service
+          content: |
+            [Unit]
+            Description=Node-local proxy for the Kubernetes API servers
+            Wants=network-online.target
+            # containerd creates its directories, which are hidden below.
+            After=network-online.target containerd.service
+            Before=kubelet.service
+            # Never give up, see docs/design.md.
+            StartLimitIntervalSec=0
+
+            [Service]
+            ExecStart=/usr/local/bin/proreus
+            StateDirectory=proreus
+            Restart=always
+            RestartSec=1
+            WatchdogSec=30
+            WatchdogSignal=SIGKILL
+            LimitCORE=0
+            LimitNOFILE=65536
+
+            # The sandbox, see docs/design.md. Only use options that exist in systemd 249.
+            CapabilityBoundingSet=
+            NoNewPrivileges=yes
+            ReadOnlyPaths=/
+            PrivateDevices=yes
+            InaccessiblePaths=-/dev/hugepages -/dev/mqueue -/dev/pts -/dev/shm
+            InaccessiblePaths=-/run/containerd -/run/user -/var/lib/containerd
+            InaccessiblePaths=-/var/lib/kubelet/plugins -/var/lib/kubelet/pods
+            RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+            SystemCallArchitectures=native
+            SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+            SystemCallErrorNumber=EPERM
+
+            [Install]
+            WantedBy=multi-user.target
+      # Proreus first. Without it, the node must not join.
+      preKubeadmCommands:
+        - install-proreus v0.1.0-rc.2 PROREUS_SHA256 || exit 1
+      # Then the takeover.
+      postKubeadmCommands:
+        - proreus takeover
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevMachineTemplate
+metadata:
+  name: prod-workers
+spec:
+  template:
+    spec:
+      backend:
+        docker: {}
