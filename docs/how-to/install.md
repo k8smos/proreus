@@ -4,7 +4,7 @@ Run all commands as root.
 
 ## Before you start
 
-- The cluster was created with kubeadm, and the nodes use systemd. Proreus was tested on Debian and Flatcar.
+- The cluster was created with kubeadm, and the nodes use systemd. Proreus was tested on Debian and Flatcar, and on Fedora with the [examples for provisioning](provision.md).
 - The node has already joined the cluster. It does not need to be `Ready`, so on a new cluster you can install proreus before the CNI plugin.
 - Port 6543 on `127.0.0.1` is free.
 
@@ -63,7 +63,7 @@ It does not protect secrets. A compromised proxy can still read kubelet's creden
 
 ## Deploy without `install`
 
-You can also deploy proreus with your own tools, such as Ignition, cloud-init or Cluster API:
+You can also deploy proreus with your own tools, such as Ignition, cloud-init or Cluster API. For the first two, there are [tested examples](provision.md). The steps are:
 
 1. On every node, put the binary, `/etc/proreus/config.toml` and the [service file](../../deploy/proreus.service) in place, then enable and start the service.
 2. Once per cluster, apply [deploy/rbac.yaml](../../deploy/rbac.yaml).

@@ -94,5 +94,5 @@ Use [Conventional Commits](https://www.conventionalcommits.org/), for example `f
 
 ## Releases
 
-1. Set the version in `Cargo.toml` and in the download commands in `docs`, together with `Cargo.lock`, and merge it.
+1. Set the version in `Cargo.toml`, in the download commands in `docs` and in the `examples`, together with `Cargo.lock`, and merge it.
 2. Tag that commit on `main` with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
