@@ -154,7 +154,7 @@ Not tested: x86_64, the download from GitHub, and Fedora with SELinux for contai
 
 ### Cluster API
 
-2026-12-27, commit `288e384`.
+2026-12-27, commit `288e384`, and `809f702` for the last test.
 
 The [example](how-to/cluster-api.md), in rootful Podman 6.2.1 on arm64: Cluster API 1.15.1 with its Docker provider, in a management cluster of kind 0.33.0 with Kubernetes 1.37.0, and kindnet as the CNI plugin. Proreus was the binary from CI, packed like a release and downloaded from a local server, as two versions with the same content. Apart from this server, only the values that the guide names were changed.
 
@@ -166,7 +166,9 @@ The [example](how-to/cluster-api.md), in rootful Podman 6.2.1 on arm64: Cluster 
 | Checksum corrected | 3 CP nodes, 2 workers | The workers are replaced. The CP nodes are only replaced after the failed Machine is deleted |
 | The same update, after `enable kube-proxy` | 3 CP nodes, 2 workers | On all new nodes, kube-proxy is connected to Proreus as well |
 | Existing cluster without Proreus, Kubernetes 1.36.4 | 1 CP node, 1 worker | Cluster API replaces both nodes, and the new ones are taken over |
-| `enable kube-proxy`, then an upgrade to Kubernetes 1.37.0 | 1 CP node, 1 worker | Both nodes are replaced. kube-proxy is upgraded and still connected to Proreus, without another `enable` |
+| `enable kube-proxy`, an upgrade from Kubernetes 1.36.4 to 1.37.0, then another worker | 3 CP nodes, 1 worker, then 2 | All nodes are replaced. Without the kubeadm patch or another `enable`, the DaemonSet still uses `proreus-kube-proxy`, and kube-proxy 1.37.0 is connected to Proreus on all nodes, also on the added one |
+
+Commit `288e384` still switched kube-proxy by changing kubeadm's ConfigMap, so the update test above used that method.
 
 The Docker provider does not run cloud-init, but runs its commands itself, one by one. Not tested: a machine that runs cloud-init, another infrastructure provider, the Ignition format of Cluster API, x86_64, and the download from GitHub.
 
@@ -180,7 +182,7 @@ The Docker provider does not run cloud-init, but runs its commands itself, one b
 | New cluster with Cilium instead of kube-proxy, certificates with `127.0.0.1` | The Cilium agents connect through Proreus. A node without Proreus stays `NotReady` until `install`, then recovers | `3b26ba4` |
 | A node joins after `enable kube-proxy` | Its kube-proxy fails until `install`, then recovers | `3b26ba4` |
 | `enable` before all nodes have Proreus, `uninstall` while kube-proxy or Cilium use it | Refused, nothing is changed | `3b26ba4` |
-| `enable` interrupted, repeated after `kubeadm init phase addon kube-proxy`, or failing | Completed, applied again, or restored | `3b26ba4` |
+| `enable` interrupted, repeated after `kubeadm init phase addon kube-proxy`, or failing | Completed, applied again, or switched back | `3b26ba4` |
 | `disable` | The ConfigMap has its original content | `3b26ba4` |
 | Metrics, also read from another node, with the API server stopped, and with an address that only appears later | Work, and `promtool check metrics` passes | `6477165` |
 | `enable kube-proxy` with 2 CP nodes and 1 worker | kube-proxy connects through Proreus on all nodes | `091f063` |
@@ -188,6 +190,13 @@ The Docker provider does not run cloud-init, but runs its commands itself, one b
 | A worker joins with a discovery file, then `uninstall`, with and without `install` before | kubelet uses the address from `cluster-info` again | `091f063` |
 | One API server cannot reach etcd for 10, 15 and 19 seconds | Connections survived 10 and 15 seconds. Before `ce62501`, they were cut in all three runs of 19 seconds: `/readyz` sometimes took 4 seconds, longer than the timeout, which counted as "no response". With `ce62501`, it counts as "not ready", and they survived 19 seconds in three runs. A fourth run does not count, because both API servers stopped responding | `ce62501` |
 | API server process frozen | Counts as "no response". Its connections were cut after 21 seconds | `ce62501` |
+
+2026-12-27, Kubernetes 1.37.0, 1 CP node and 1 worker. Proreus on the worker was stopped for 25 seconds and started again, which interrupts kubelet's watches. `enable kube-proxy` ran right after that, 4 times with each version:
+
+| Version | Result |
+|---|---|
+| `b7cdedf`, which changes kubeadm's ConfigMap | In 3 of 4 runs, the new kube-proxy Pod on the worker started with the old ConfigMap, and still used the original address after 60 seconds. `enable` did not notice, because it only checks its own node |
+| With a ConfigMap of its own ([ADR-0006](adr/0006-own-configmap-for-kube-proxy.md)) | In all 4 runs, kube-proxy connected through Proreus at once |
 
 ## Tests of the architecture with local-apiserver-lb
 

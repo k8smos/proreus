@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use http::Request;
 use k8s_openapi::api::authentication::v1::SelfSubjectReview;
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::api::PostParams;
@@ -67,4 +68,47 @@ pub async fn cluster_endpoint(local: &Address) -> Result<Address> {
     let data = cluster_info.data.unwrap_or_default();
     let text = data.get("kubeconfig").context("cluster-info is empty")?;
     kubeconfig::parse(text).context("in cluster-info")
+}
+
+/// Applies a manifest with a Role and its RoleBinding, which are both called `name`.
+/// The API server parses the YAML itself.
+pub async fn apply_rbac(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    manifest: &'static str,
+) -> Result<()> {
+    let (role, binding) = split_rbac(manifest)?;
+    for (resource, manifest) in [("roles", role), ("rolebindings", binding)] {
+        let path = format!(
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/{namespace}/{resource}/{name}?fieldManager=proreus"
+        );
+        let request = Request::patch(path)
+            .header("Content-Type", "application/apply-patch+yaml")
+            .body(manifest.into())?;
+        client.request_text(request).await?;
+    }
+    Ok(())
+}
+
+fn split_rbac(manifest: &str) -> Result<(&str, &str)> {
+    manifest.split_once("\n---\n").context("unexpected layout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_the_rbac_manifests() {
+        for manifest in [
+            include_str!("../../deploy/rbac.yaml"),
+            include_str!("../../deploy/kube-proxy-rbac.yaml"),
+        ] {
+            let (role, binding) = split_rbac(manifest).unwrap();
+            assert!(role.contains("\nkind: Role\n"));
+            assert!(binding.contains("\nkind: RoleBinding\n"));
+            assert!(!binding.contains("\n---\n"));
+        }
+    }
 }

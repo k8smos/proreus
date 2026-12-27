@@ -87,7 +87,7 @@ Do not run `proreus install` on the nodes to update them: Cluster API does not n
 
 ## Upgrade Kubernetes
 
-Change the version of Kubernetes as usual with Cluster API. Nothing is needed for proreus. kube-proxy keeps using it as well, because Cluster API only changes the image of kube-proxy, and does not run `kubeadm upgrade`.
+Change the version of Kubernetes as usual with Cluster API. Nothing is needed for proreus. kube-proxy keeps using it as well, because Cluster API only changes the image in its DaemonSet, and does not run `kubeadm upgrade`. So you need neither the [kubeadm patch](switch-kube-proxy.md#keep-the-switch-during-upgrades) nor another `proreus enable kube-proxy`.
 
 ## If something fails
 

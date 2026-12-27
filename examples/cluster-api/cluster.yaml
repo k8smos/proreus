@@ -1,7 +1,7 @@
 # Creates a cluster with Cluster API, whose nodes use Proreus from the start.
 # docs/how-to/cluster-api.md explains what to change.
 #
-# Tested on arm64 with Proreus 288e384, Cluster API 1.15.1 with its Docker provider,
+# Tested on arm64 with Proreus 809f702, Cluster API 1.15.1 with its Docker provider,
 # and Kubernetes 1.36.4 and 1.37.0.
 
 # The infrastructure is for the Docker provider, which is only meant for tests.

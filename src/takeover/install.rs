@@ -6,7 +6,6 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use http::Request;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::ListParams;
 use kube::{Api, Client};
@@ -324,7 +323,8 @@ async fn ensure_permission(kubelet: &Path, local: &Address) -> Result<()> {
         return Ok(());
     }
     println!("Allowing all nodes to read the API server list ...");
-    apply_rbac(admin, local)
+    let admin_client = cluster::client(admin, local).await?;
+    cluster::apply_rbac(&admin_client, "default", "proreus", RBAC)
         .await
         .context("applying deploy/rbac.yaml")?;
     let deadline = Instant::now() + START_LIMIT;
@@ -342,26 +342,6 @@ async fn list_api_servers(client: &Client) -> kube::Result<()> {
     let api = Api::<EndpointSlice>::namespaced(client.clone(), "default");
     let only_kubernetes = ListParams::default().fields("metadata.name=kubernetes");
     api.list(&only_kubernetes).await.map(drop)
-}
-
-/// The API server parses the YAML itself.
-async fn apply_rbac(admin: &Path, local: &Address) -> Result<()> {
-    let client = cluster::client(admin, local).await?;
-    for (resource, manifest) in rbac_manifests()? {
-        let path = format!(
-            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/{resource}/proreus?fieldManager=proreus"
-        );
-        let request = Request::patch(path)
-            .header("Content-Type", "application/apply-patch+yaml")
-            .body(manifest.into())?;
-        client.request_text(request).await?;
-    }
-    Ok(())
-}
-
-fn rbac_manifests() -> Result<[(&'static str, &'static str); 2]> {
-    let (role, binding) = RBAC.split_once("\n---\n").context("unexpected layout")?;
-    Ok([("roles", role), ("rolebindings", binding)])
 }
 
 #[cfg(test)]
@@ -448,14 +428,6 @@ mod tests {
             let (load, active, file) = properties;
             assert_eq!(state(load, active, file), expected, "{properties:?}");
         }
-    }
-
-    #[test]
-    fn splits_the_rbac_manifests() {
-        let [role, binding] = rbac_manifests().unwrap();
-        assert!(role.1.contains("\nkind: Role\n"));
-        assert!(binding.1.contains("\nkind: RoleBinding\n"));
-        assert!(!binding.1.contains("\n---\n"));
     }
 
     #[test]
