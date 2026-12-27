@@ -1,6 +1,6 @@
 # Configuration
 
-Proreus reads `/etc/proreus/config.toml` when it starts. After a change, run `systemctl restart proreus`. An unknown key is an error.
+Proreus reads `/etc/proreus/config.toml` when it starts. After a change, run `systemctl restart proreus`, which [briefly interrupts](../how-to/install.md#update-proreus) the API access of the node. An unknown key is an error, and proreus does not start. This includes the keys that [`v0.1.0-rc.1` had](../how-to/install.md#upgrade-from-v010-rc1).
 
 [config.example.toml](../../config.example.toml) contains all keys with their defaults.
 

@@ -53,7 +53,7 @@ It restores the original addresses, and removes the annotation and `/etc/proreus
 
 It refuses to run while kube-proxy is switched to proreus, also after an upgrade has reset it or if version 0.1.0-rc.1 switched it, while kube-proxy or another program is connected to it, and when a component cannot use its original address. Nothing has been changed then.
 
-A node without a record of its original address gets the cluster endpoint. This is the case if it joined through proreus, or was taken over by version 0.1.0-rc.1, whose records in `/var/lib/proreus/original/` are ignored because the service could have changed them.
+A node without a record of its original address gets the cluster endpoint. This is the case if it joined through proreus, or was taken over by version 0.1.0-rc.1, whose records in `/var/lib/proreus/original/` are ignored because the service could have changed them. [Upgrading directly from that version](../how-to/install.md#upgrade-from-v010-rc1) is not supported.
 
 ## `proreus enable kube-proxy`
 

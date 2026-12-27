@@ -20,7 +20,7 @@ The parts for Kubernetes are the minimum that kubeadm needs. If you already have
 
 - Choose a [cluster endpoint](../design.md#recommendations-for-the-cluster-endpoint), and make sure that every new node can resolve it. At first it must point at the first CP node.
 - Every machine needs a hostname of its own, and an SSH key for you. Most platforms provide both. Otherwise, add them to the examples.
-- The examples need `v0.1.0-rc.2` or later, because earlier versions have no `proreus takeover`. Check that it has been [released](https://github.com/k8smos/proreus/releases).
+- The examples need `v0.1.0-rc.2` or later, because earlier versions have no `proreus takeover`.
 
 ## What to change
 
@@ -78,7 +78,7 @@ systemctl status kubeadm-init kubeadm-join      # with Ignition: one of them exi
 grep server: /etc/kubernetes/kubelet.conf
 ```
 
-The address is `https://127.0.0.1:6543`. What happened is in `/var/log/cloud-init-output.log`, or in the journal of the service.
+The address is `https://127.0.0.1:6543`. You can also [check the path to the API](install.md#check-the-path-to-the-api). What happened is in `/var/log/cloud-init-output.log`, or in the journal of the service.
 
 - **`kubeadm` failed**, or a step before it: correct the cause and create the machine again.
 - **`kubectl apply` failed**: the cluster exists. Run the command again, then `proreus takeover`.
