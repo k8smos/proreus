@@ -17,7 +17,7 @@ The example was [tested](../results.md#cluster-api) with the Docker provider, wh
 
 - You have a management cluster with the kubeadm providers of Cluster API and the provider for your infrastructure. The example uses the API version `v1beta2`.
 - The machine image has systemd, curl, containerd and Kubernetes, with kubectl on CP nodes.
-- The example needs `v0.1.0-rc.2` or later, because earlier versions have no `proreus takeover`. Check that it has been [released](https://github.com/k8smos/proreus/releases).
+- The example needs `v0.1.0-rc.2` or later, because earlier versions have no `proreus takeover`.
 
 ## What to change
 

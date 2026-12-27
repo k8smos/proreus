@@ -14,7 +14,7 @@ The command does not change kubeadm's ConfigMap. It creates one of its own, `pro
 
 ## Keep the switch during upgrades
 
-`kubeadm upgrade` writes the DaemonSet again, which resets the switch. From Kubernetes 1.37 on, kubeadm can apply the change itself. Put the patch on **every** control plane node, with the version of proreus that you use. The patch is available from `v0.1.0-rc.2` on; check that it has been [released](https://github.com/k8smos/proreus/releases):
+`kubeadm upgrade` writes the DaemonSet again, which resets the switch. From Kubernetes 1.37 on, kubeadm can apply the change itself. Put the patch on **every** control plane node, with the version of proreus that you use. The patch is available from `v0.1.0-rc.2` on:
 
 ```bash
 VERSION=v0.1.0-rc.2

@@ -18,6 +18,7 @@
 - [Commands](reference/commands.md)
 - [Configuration](reference/configuration.md)
 - [Metrics](reference/metrics.md)
+- [Support and limits](reference/support.md): what is supported, what was tested, and what stays compatible
 - [Test and performance results](results.md): what was tested, and how proreus performs, with versions and dates
 
 **Explanation**

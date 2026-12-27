@@ -29,7 +29,9 @@ It does not include:
 
 - An entry point for external `kubectl`, CI or joining nodes; these keep using the cluster endpoint (a router, load balancer, VIP or DNS)
 - Automatic configuration of Cilium (documentation only)
+- Migration from version 0.1.0-rc.1
 - A command that generates the discovery file
+- IPv6 and dual-stack
 - DNS SRV, a static Pod mode, deb/rpm packages, issuing or rotating dedicated certificates
 
 ## Architecture
@@ -322,7 +324,7 @@ Without seeds, `install` uses the original address in `kubelet.conf` (the cluste
 
 ### Supported operating systems
 
-There is no fixed list. The requirements are systemd, a place for the binary, and a writable `kubelet.conf`. The path of the binary can be changed: Flatcar, for example, has a read-only `/usr` and needs `/opt/bin`. Proreus was tested on [Debian](results.md#on-virtual-machines), [Flatcar](results.md#on-flatcar) and [Fedora](results.md#provisioning-with-the-examples).
+There is no fixed list. The requirements are systemd 249 or later, a distribution that can run a [supported version of Kubernetes](reference/support.md), a place for the binary, and a writable `kubelet.conf`. The path of the binary can be changed: Flatcar, for example, has a read-only `/usr` and needs `/opt/bin`. Proreus was tested on [Debian](results.md#on-virtual-machines), [Flatcar](results.md#on-flatcar) and [Fedora](results.md#provisioning-with-the-examples).
 
 Talos (which has KubePrism) and Bottlerocket are not supported.
 

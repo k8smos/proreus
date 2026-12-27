@@ -27,7 +27,7 @@ The nodes are containers named `proreus-control-plane`, `proreus-control-plane2`
 Download proreus for Linux. The nodes run Linux even if your machine does not:
 
 ```bash
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0-rc.2
 ARCH=$(docker exec proreus-worker uname -m)
 NAME=proreus-$VERSION-$ARCH-unknown-linux-musl
 curl -fsSL "https://github.com/k8smos/proreus/releases/download/$VERSION/$NAME.tar.gz" | tar -xz

@@ -4,7 +4,8 @@ Run all commands as root.
 
 ## Before you start
 
-- The cluster was created with kubeadm, and the nodes use systemd. Proreus was tested on Debian and Flatcar, and on Fedora with the [examples for provisioning](provision.md).
+- Your cluster and nodes are [supported](../reference/support.md): among others, a kubeadm cluster with Kubernetes 1.36 to 1.38, IPv4, and systemd 249 or later.
+- No node still has `v0.1.0-rc.1`. Otherwise, [remove it first](#upgrade-from-v010-rc1).
 - The node has already joined the cluster. It does not need to be `Ready`, so on a new cluster you can install proreus before the CNI plugin.
 - Port 6543 on `127.0.0.1` is free.
 
@@ -13,7 +14,7 @@ Run all commands as root.
 On every node:
 
 ```bash
-VERSION=v0.1.0-rc.1
+VERSION=v0.1.0-rc.2
 NAME=proreus-$VERSION-$(uname -m)-unknown-linux-musl
 URL=https://github.com/k8smos/proreus/releases/download/$VERSION
 curl -fsSLO "$URL/$NAME.tar.gz"
@@ -55,6 +56,24 @@ Proreus repeats this check every 5 minutes. If a component bypasses it later, fo
 
 Once all nodes have proreus, [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) as well.
 
+### Check the path to the API
+
+On any node, send a request through the local endpoint:
+
+```bash
+curl -k https://127.0.0.1:6543/readyz
+```
+
+If you changed `listen`, use that address.
+
+| Result | Meaning |
+|---|---|
+| Any answer from the API server, also an error such as 401 or 403 | The path works: proreus runs, and reaches an API server. Usually the answer is `ok` |
+| `Connection refused` | Proreus does not run. See `journalctl -u proreus` |
+| The connection is closed or times out without an answer | Proreus runs, but no API server answers |
+
+`-k` is needed because the certificate of the API server usually does not contain `127.0.0.1`. The request does not show whether the components of the node use proreus: for that, see above.
+
 ## Know what the service can do
 
 The service runs as root, but in a sandbox: it has no capabilities, and its file system is read-only except for `/var/lib/proreus`. This makes it hard to change the node through a compromised proxy.
@@ -77,17 +96,67 @@ This takes over the components in the same way as `install`. To undo it while pr
 
 ## Update proreus
 
+This does not work from `v0.1.0-rc.1`, see [below](#upgrade-from-v010-rc1).
+
 Download the new version as above, then install it again, node by node. This also updates the service file, and keeps the configuration:
 
 ```bash
 proreus install
 ```
 
-This interrupts the connections of the node's components for a moment. They reconnect by themselves. `install` may restart one that has not reconnected yet.
+**This briefly interrupts the API access of the node.** Proreus restarts, which cuts all connections through it, also those of kube-proxy and Cilium, and refuses new ones until it runs again. The components reconnect by themselves. `install` may restart one that has not reconnected yet. Running Pods are not affected, unless they use the local endpoint themselves.
+
+The same happens at every `systemctl restart proreus`. Continue with the next node only when the [path to the API](#check-the-path-to-the-api) works again, so that only one node is interrupted at a time.
 
 If the update fails, `install` puts the previous service file back, and the service runs again if it did before. It cannot restore the binary that you overwrote: if the new version is the problem, download the old one again, put it in the same place and run `systemctl restart proreus`.
 
 To go back to an older version after a successful update, run `proreus install` with the old binary. Restarting the service is not enough: a version that does not report to the watchdog of the new service file is ended every 30 seconds.
+
+## Upgrade from `v0.1.0-rc.1`
+
+A direct upgrade is not supported. Remove `v0.1.0-rc.1` with its own commands, then install the new version.
+
+**Do not just replace the binary.** `v0.1.0-rc.1` accepts settings that no longer exist, and a copy of its `config.example.toml` contains all of them. With such a configuration file, the new version does not start:
+
+- The node's components lose the API at the next start of proreus, for example with `systemctl restart proreus` or after a reboot. Until then, the old process keeps running, so nothing seems wrong.
+- `install` and `uninstall` of the new version fail too, without changing anything.
+
+Even without these settings, the new version does not know the original addresses that `v0.1.0-rc.1` recorded, and cannot switch back a kube-proxy that it switched.
+
+Do this instead, while all nodes still have the old binary:
+
+1. If kube-proxy uses proreus, switch it back, on one control plane node. If Cilium does, [change its address back](use-with-cilium.md#before-you-uninstall-proreus).
+
+   ```bash
+   proreus disable kube-proxy
+   ```
+
+2. On every node, uninstall the old version:
+
+   ```bash
+   proreus uninstall
+   ```
+
+3. `uninstall` keeps `/etc/proreus/config.toml`. On every node, delete the removed settings from it before you install the new version:
+
+   - In `[health]`: `all_unhealthy_interval_ms`, `timeout_ms`, `failure_threshold` and `success_threshold`
+   - The whole table `[connection]`
+
+   Their values are [fixed](../design.md#fixed-values) now. If you do not need the other settings either, delete the file, and `install` creates a new one.
+
+4. [Download](#download) and [install](#install) the new version, on a control plane node first. Then [switch kube-proxy](switch-kube-proxy.md) or [Cilium](use-with-cilium.md) again.
+
+### If you have already replaced the binary
+
+If you have already switched kube-proxy with the new version, run `proreus disable kube-proxy` with it first.
+
+If the log of proreus says `unknown field`, it does not start because of a removed setting. In any case, put the old version back: [download](#download) it with `VERSION=v0.1.0-rc.1`, to the same place, and run its `install`. This also puts the old service file back:
+
+```bash
+proreus install
+```
+
+Once this has worked on every node with the new binary, continue with step 1.
 
 ## Uninstall
 
@@ -97,7 +166,7 @@ If kube-proxy or Cilium use proreus, switch them back first. Then, on every node
 proreus uninstall
 ```
 
-The components get their original addresses back. A node that was taken over by version 0.1.0-rc.1 gets the cluster endpoint instead, unless you run `proreus uninstall` with that version before you update. The configuration file, the binary and the permissions stay. To remove them too:
+The components get their original addresses back. The configuration file, the binary and the permissions stay. To remove them too:
 
 ```bash
 rm -r /etc/proreus /usr/local/bin/proreus
