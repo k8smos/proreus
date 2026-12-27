@@ -94,9 +94,14 @@ Use [Conventional Commits](https://www.conventionalcommits.org/), for example `f
 
 ## Releases
 
-1. Set the version in `Cargo.toml`, in the download commands in `docs` and in the `examples`, together with `Cargo.lock`, and merge it.
-2. Run the [checks on real machines](#checks-on-real-machines) with the binary that CI built for this commit, and merge their results into [docs/results.md](docs/results.md).
-3. Tag the commit from step 1 with the same version, such as `v0.1.0`, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
+A version is first published as a release candidate, and tested as users get it:
+
+1. Publish a release candidate, such as `v0.1.0-rc.2`:
+   1. Set the version in `Cargo.toml`, in the download commands in `docs` and in the `examples`, together with `Cargo.lock`, and merge it.
+   2. Tag that commit on `main` with the same version, and push the tag. When CI passes, GitHub publishes the binaries as a pre-release.
+2. Create the test clusters with the published binaries, and run all [checks on real machines](#checks-on-real-machines), including the full 7 days. Merge the results into [docs/results.md](docs/results.md).
+3. If the behavior of the proxy changes after that, publish a new release candidate and run all checks again, including the 7 days.
+4. Only when all checks have passed, publish the final version, such as `v0.1.0`, in the same way as in step 1. It may only differ from the last release candidate in the version and the documentation.
 
 ### Checks on real machines
 
@@ -122,4 +127,4 @@ tests/release/nodes.sh --cp cp1 --cp cp2 --cp cp3 --worker worker1 \
   --kubernetes 1.38.0 --output nodes.md
 ```
 
-Each script ends with `PASSED` or `FAILED`, and exits with 0 only if it passed. It writes its results as Markdown. Before you add them to the document, replace the version with the tested commit, and add what was not tested. If a script fails, do not just run it again: open an issue with its output.
+Each script ends with `PASSED` or `FAILED`, and exits with 0 only if it passed. It writes its results as Markdown. Before you add them to the document, remove the names of the machines, and add what was not tested. If a script fails, do not just run it again: open an issue with its output.
