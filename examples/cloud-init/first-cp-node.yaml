@@ -1,0 +1,170 @@
+#cloud-config
+# Creates a kubeadm cluster with Proreus, as its first CP node.
+# docs/how-to/provision.md explains what to change.
+#
+# Tested on arm64 with Proreus b7cdedf and Kubernetes 1.38.0, on:
+# - Debian 13 (image 20261217-2695), containerd 2.4.3
+# - Fedora 45 (image 45-1.4) with SELinux enforcing, containerd 2.4.3
+
+write_files:
+  # Proreus
+  - path: /etc/proreus/config.toml
+    content: |
+      # The cluster endpoint, until the cluster provides the list of API servers.
+      seeds = ["kube-apiserver.prod.example.com"]
+  # The same as deploy/proreus.service.
+  - path: /etc/systemd/system/proreus.service
+    content: |
+      [Unit]
+      Description=Node-local proxy for the Kubernetes API servers
+      Wants=network-online.target
+      # containerd creates its directories, which are hidden below.
+      After=network-online.target containerd.service
+      Before=kubelet.service
+      # Never give up, see docs/design.md.
+      StartLimitIntervalSec=0
+
+      [Service]
+      ExecStart=/usr/local/bin/proreus
+      StateDirectory=proreus
+      Restart=always
+      RestartSec=1
+      WatchdogSec=30
+      WatchdogSignal=SIGKILL
+      LimitCORE=0
+      LimitNOFILE=65536
+
+      # The sandbox, see docs/design.md. Only use options that exist in systemd 249.
+      CapabilityBoundingSet=
+      NoNewPrivileges=yes
+      ReadOnlyPaths=/
+      PrivateDevices=yes
+      InaccessiblePaths=-/dev/hugepages -/dev/mqueue -/dev/pts -/dev/shm
+      InaccessiblePaths=-/run/containerd -/run/user -/var/lib/containerd
+      InaccessiblePaths=-/var/lib/kubelet/plugins -/var/lib/kubelet/pods
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
+      SystemCallArchitectures=native
+      SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+      SystemCallErrorNumber=EPERM
+
+      [Install]
+      WantedBy=multi-user.target
+  # The same as deploy/rbac.yaml.
+  - path: /etc/proreus/rbac.yaml
+    content: |
+      # Lets every node read the list of API servers, and nothing else.
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: Role
+      metadata:
+        name: proreus
+        namespace: default
+      rules:
+        - apiGroups: [discovery.k8s.io]
+          resources: [endpointslices]
+          resourceNames: [kubernetes]
+          verbs: [list, watch]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: RoleBinding
+      metadata:
+        name: proreus
+        namespace: default
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: Role
+        name: proreus
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: Group
+          name: system:nodes
+
+  # Kubernetes
+  - path: /etc/kubeadm.yaml
+    permissions: "0600"
+    content: |
+      apiVersion: kubeadm.k8s.io/v1beta4
+      kind: ClusterConfiguration
+      kubernetesVersion: v1.38.0
+      controlPlaneEndpoint: kube-apiserver.prod.example.com:6443
+      apiServer:
+        # Only needed by clients that cannot verify another name, such as Cilium.
+        certSANs: [127.0.0.1, localhost]
+      networking:
+        podSubnet: 10.244.0.0/16
+  - path: /etc/modules-load.d/kubernetes.conf
+    content: |
+      br_netfilter
+  - path: /etc/sysctl.d/kubernetes.conf
+    content: |
+      net.ipv4.ip_forward = 1
+  # Fedora swaps to compressed memory by default. An empty file turns this off.
+  - path: /etc/systemd/zram-generator.conf
+  - path: /etc/containerd/config.toml
+    content: |
+      version = 3
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+      runtime_type = "io.containerd.runc.v2"
+      options = { SystemdCgroup = true }
+  - path: /usr/local/sbin/install-kubernetes
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      packages=https://pkgs.k8s.io/core:/stable:/v1.38
+      . /etc/os-release
+      case $ID in
+        debian)
+          docker=https://download.docker.com/linux/debian
+          curl -fsSL -o /etc/apt/keyrings/docker.asc $docker/gpg
+          curl -fsSL -o /etc/apt/keyrings/kubernetes.asc $packages/deb/Release.key
+          cat > /etc/apt/sources.list.d/kubernetes.list <<EOF
+      deb [signed-by=/etc/apt/keyrings/docker.asc] $docker $VERSION_CODENAME stable
+      deb [signed-by=/etc/apt/keyrings/kubernetes.asc] $packages/deb/ /
+      EOF
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          # Keeps the configuration of containerd from above.
+          apt-get install --yes --option Dpkg::Options::=--force-confold \
+            containerd.io kubeadm kubectl kubelet
+          apt-mark hold kubeadm kubectl kubelet
+          ;;
+        fedora)
+          cat > /etc/yum.repos.d/kubernetes.repo <<EOF
+      [kubernetes]
+      name=Kubernetes
+      baseurl=$packages/rpm/
+      gpgkey=$packages/rpm/repodata/repomd.xml.key
+      gpgcheck=1
+      EOF
+          dnf install --assumeyes containerd kubeadm kubectl kubelet
+          ;;
+      esac
+      swapoff --all
+      modprobe br_netfilter
+      sysctl --load /etc/sysctl.d/kubernetes.conf
+      systemctl enable kubelet
+      systemctl enable containerd
+      systemctl restart containerd
+
+# Only runs at the first boot. It stops at the first command that fails.
+runcmd:
+  - set -eu
+  - install-kubernetes
+
+  # Proreus first
+  - version=v0.1.0-rc.2
+  - name=proreus-$version-x86_64-unknown-linux-musl
+  - cd /root
+  - curl -fsSLO "https://github.com/k8smos/proreus/releases/download/$version/$name.tar.gz"
+  - echo "PROREUS_SHA256  $name.tar.gz" | sha256sum --check
+  - tar -xzf "$name.tar.gz"
+  - install -m 755 "$name/proreus" /usr/local/bin/proreus
+  - systemctl daemon-reload
+  - systemctl enable --now proreus
+
+  # Then the cluster, and once per cluster the permissions
+  - kubeadm init --config /etc/kubeadm.yaml
+  - kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /etc/proreus/rbac.yaml
+
+  # Then the takeover
+  - proreus takeover

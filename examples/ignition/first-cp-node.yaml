@@ -1,0 +1,108 @@
+# Creates a kubeadm cluster with Proreus on Flatcar, as its first CP node.
+# docs/how-to/provision.md explains what to change.
+#
+# Tested on arm64 with Proreus b7cdedf, Kubernetes 1.38.0, Flatcar 4757.2.6 and
+# Butane 0.29.0.
+variant: flatcar
+version: 1.1.0
+
+storage:
+  directories:
+    - path: /opt/bin
+  files:
+    # Proreus
+    - path: /opt/proreus/proreus.tar.gz
+      contents:
+        source: https://github.com/k8smos/proreus/releases/download/v0.1.0-rc.2/proreus-v0.1.0-rc.2-x86_64-unknown-linux-musl.tar.gz
+        verification:
+          hash: sha256-PROREUS_SHA256
+    - path: /etc/proreus/config.toml
+      contents:
+        inline: |
+          # The cluster endpoint, until the cluster provides the list of API servers.
+          seeds = ["kube-apiserver.prod.example.com"]
+    - path: /etc/proreus/rbac.yaml
+      contents:
+        local: deploy/rbac.yaml
+
+    # Kubernetes
+    - path: /opt/extensions/kubernetes.raw
+      contents:
+        source: https://extensions.flatcar.org/extensions/kubernetes-v1.38.0-x86-64.raw
+        verification:
+          hash: sha256-1ae89f3d89f6705ffe2e857bebb31ac7ca60d45d4480448670ed65b21e074864
+    - path: /etc/sysctl.d/kubernetes.conf
+      contents:
+        inline: |
+          net.ipv4.ip_forward = 1
+    - path: /etc/modules-load.d/kubernetes.conf
+      contents:
+        inline: |
+          br_netfilter
+    - path: /etc/kubeadm.yaml
+      mode: 0600
+      contents:
+        inline: |
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: ClusterConfiguration
+          kubernetesVersion: v1.38.0
+          controlPlaneEndpoint: kube-apiserver.prod.example.com:6443
+          apiServer:
+            # Only needed by clients that cannot verify another name, such as Cilium.
+            certSANs: [127.0.0.1, localhost]
+          networking:
+            podSubnet: 10.244.0.0/16
+  links:
+    - path: /etc/extensions/kubernetes.raw
+      target: /opt/extensions/kubernetes.raw
+
+systemd:
+  units:
+    # Proreus first
+    - name: proreus-unpack.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Unpack Proreus
+        ConditionPathExists=!/opt/bin/proreus
+        Before=proreus.service
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/bin/tar -xzf /opt/proreus/proreus.tar.gz -C /opt/proreus --strip-components=1
+        ExecStart=/usr/bin/mv /opt/proreus/proreus /opt/bin/proreus
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: proreus.service
+      enabled: true
+      contents_local: deploy/proreus.service
+      dropins:
+        - name: path.conf
+          contents: |
+            [Service]
+            ExecStart=
+            ExecStart=/opt/bin/proreus
+
+    # Then the cluster, once per cluster the permissions, and the takeover
+    - name: kubeadm-init.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Create the cluster and take over its node clients
+        # Not again after a reboot.
+        ConditionPathExists=!/etc/kubernetes/kubelet.conf
+        Requires=containerd.service proreus.service
+        Wants=network-online.target
+        After=network-online.target containerd.service proreus.service
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/bin/kubeadm init --config /etc/kubeadm.yaml
+        ExecStart=/usr/bin/kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /etc/proreus/rbac.yaml
+        ExecStart=/opt/bin/proreus takeover
+
+        [Install]
+        WantedBy=multi-user.target
